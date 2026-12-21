@@ -6,11 +6,14 @@
 mod audio_in;
 mod config;
 mod core_loop;
+mod corrections;
 mod grimoire;
 mod llm;
 mod memory;
 mod persona;
 mod rite;
+mod sano_amy;
+mod sano_heart;
 mod speech_out;
 mod streak;
 mod text_io;
@@ -31,20 +34,24 @@ use crate::persona::Persona;
 use crate::speech_out::{Mouth, Voice};
 
 const USAGE: &str = "\
-usage: lasthope [--text] [--no-ui] | --mics
+usage: lasthope [--text] [--no-ui] | --mics | --hear FILE.wav… | --say TEXT [--voice N] [--out FILE.wav]
 
   --text   type instead of speaking: stdin replaces the mic, stdout the speaker
            (no speech models are loaded)
   --no-ui  no web UI; the program ends when the rite closes
   --mics   list microphones and show which one she will listen through
            (with MIC_DEVICE; a mic chosen in the Chamber or with /mic overrides it)
+  --hear   transcribe WAV files with the ears (ASR_ENGINE, corrections.txt applied) and time it
+  --say    speak TEXT into a WAV file (TTS_ENGINE; default output.wav) and time it
 
 settings (environment or .env): LLM_BASE_URL, LLM_API_KEY, LLM_MODEL
 optional: LLM_TEMPERATURE (0.8), PERSONA_PATH (./persona.md), DB_PATH (./lasthope.db),
           MIC_DEVICE (part of a mic name, or \"default\"; the starting choice), END_OF_TURN_MS (1200),
           KOKORO_DIR (./kokoro-multi-lang-v1_0), MODELS_DIR (./models),
           UI_BIND (127.0.0.1; 0.0.0.0 lets your phone in, with a key), UI_PORT (7700), UI_DIR (./ui),
-          BOOKS_DIR (./books: the grimoire's PDFs)
+          BOOKS_DIR (./books: the grimoire's PDFs),
+          ASR_ENGINE (whisper | moonshine), TTS_ENGINE (kokoro | sano),
+          CORRECTIONS_PATH (./corrections.txt: \"misheard => meant\" per line)
 
 spoken commands: \"close the rite\" / \"end the session\" ends the session,
                  \"begin / pause / reset the vigil\" drives the focus timer,
@@ -64,6 +71,12 @@ async fn main() -> Result<()> {
         println!("{}", audio_in::describe_mics(pref.as_deref())?);
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "--hear") {
+        return hear(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "--say") {
+        return say(&args[1..]);
+    }
     if let Some(bad) = args.iter().find(|a| *a != "--text" && *a != "--no-ui") {
         anyhow::bail!("unknown argument {bad:?}\n\n{USAGE}");
     }
@@ -71,6 +84,8 @@ async fn main() -> Result<()> {
     let want_ui = !args.iter().any(|a| a == "--no-ui");
 
     let cfg = Config::load()?;
+    speech_out::set_engine(cfg.tts_engine);
+    audio_in::set_engine(cfg.asr_engine);
     let llm = LlmClient::new(cfg.llm.clone())?;
     let persona = Persona::new(cfg.persona_path.clone(), cfg.temperature);
     let memory = Memory::open(&cfg.db_path).await?;
@@ -152,5 +167,74 @@ async fn main() -> Result<()> {
         .run(ui_up)
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(1), printer).await;
+    Ok(())
+}
+
+/// `--hear FILE…`: what the ears make of recordings, and how fast.
+fn hear(files: &[String]) -> Result<()> {
+    anyhow::ensure!(!files.is_empty(), "--hear needs WAV files\n\n{USAGE}");
+    let cfg = Config::load_speech()?;
+    let t = Instant::now();
+    let ears = audio_in::Ears::load(&cfg.models_dir, cfg.asr_engine)?;
+    let fix = corrections::Corrections::new(cfg.corrections_path.clone());
+    eprintln!("{:?} loaded in {} ms", cfg.asr_engine, t.elapsed().as_millis());
+    for file in files {
+        let wave = sherpa_onnx::Wave::read(file).ok_or_else(|| anyhow::anyhow!("cannot read {file}"))?;
+        let audio = match wave.sample_rate() {
+            16_000 => wave.samples().to_vec(),
+            r => sherpa_onnx::LinearResampler::create(r, 16_000)
+                .ok_or_else(|| anyhow::anyhow!("no resampler for {r} Hz"))?
+                .resample(wave.samples(), true),
+        };
+        let t = Instant::now();
+        let text = fix.apply(ears.transcribe(&audio).trim());
+        let ms = t.elapsed().as_millis();
+        println!("{file}\t{:.1}s audio\t{ms} ms\t{text}", audio.len() as f32 / 16_000.0);
+    }
+    Ok(())
+}
+
+/// `--say TEXT [--voice N] [--out FILE]`: her voice into a WAV file, timed.
+fn say(args: &[String]) -> Result<()> {
+    let mut text = None;
+    let mut voice = None;
+    let mut out = "output.wav".to_string();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--voice" => voice = Some(it.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--voice needs a number"))?),
+            "--out" => out = it.next().ok_or_else(|| anyhow::anyhow!("--out needs a file"))?.clone(),
+            _ if text.is_none() => text = Some(a.clone()),
+            _ => anyhow::bail!("unexpected {a:?}\n\n{USAGE}"),
+        }
+    }
+    let text = text.ok_or_else(|| anyhow::anyhow!("--say needs the text\n\n{USAGE}"))?;
+    let cfg = Config::load_speech()?;
+    speech_out::set_engine(cfg.tts_engine);
+    let list = speech_out::voice_list();
+    let dir = match cfg.tts_engine {
+        config::TtsEngine::Kokoro => cfg.kokoro_dir.clone(),
+        config::TtsEngine::Sano => cfg.models_dir.join("sano"),
+    };
+    let t = Instant::now();
+    let engine = speech_out::Engine::load(cfg.tts_engine, &dir)?;
+    let loaded = t.elapsed();
+    let voice = voice.unwrap_or(list.default);
+    anyhow::ensure!(list.name(voice).is_some(), "{} has no voice {voice}", list.engine);
+    engine.set_voice(voice, speech_out::DEFAULT_SPEED);
+    let t = Instant::now();
+    engine.save_wav(&text, std::path::Path::new(&out))?;
+    let took = t.elapsed();
+    let wave = sherpa_onnx::Wave::read(&out).ok_or_else(|| anyhow::anyhow!("cannot read back {out}"))?;
+    let secs = wave.samples().len() as f32 / wave.sample_rate() as f32;
+    println!(
+        "{out}\t{} / {}\tloaded {} ms\t{:.2}s audio in {} ms (RTF {:.3})",
+        list.engine,
+        list.name(voice).unwrap_or("?"),
+        loaded.as_millis(),
+        secs,
+        took.as_millis(),
+        took.as_secs_f32() / secs
+    );
     Ok(())
 }

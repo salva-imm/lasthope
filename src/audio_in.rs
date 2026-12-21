@@ -34,10 +34,12 @@ use sherpa_onnx::{
 
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{AsrEngine, Config};
+use crate::corrections::Corrections;
 
 const SAMPLE_RATE: i32 = 16_000;
 const WHISPER_DIR: &str = "sherpa-onnx-whisper-small.en";
+pub const MOONSHINE_DIR: &str = "sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27";
 /// Silence that closes one VAD speech segment (a turn may hold several).
 const SEGMENT_SILENCE: f32 = 0.5;
 
@@ -104,9 +106,26 @@ impl MicChoice {
     }
 }
 
+static ENGINE: std::sync::OnceLock<AsrEngine> = std::sync::OnceLock::new();
+
+/// Choose the engine for this run (the Chamber shows it).
+pub fn set_engine(engine: AsrEngine) {
+    let _ = ENGINE.set(engine);
+}
+
+/// The engine the ears use, for the Chamber.
+pub fn engine_name() -> &'static str {
+    match ENGINE.get() {
+        Some(AsrEngine::Moonshine) => "Moonshine Tiny",
+        _ => "Whisper small.en",
+    }
+}
+
 pub(crate) struct Ears {
     asr: OfflineRecognizer,
     vad: VoiceActivityDetector,
+    /// `misheard => meant`, applied to every transcript.
+    fix: Option<Corrections>,
 }
 
 /// Audio handed from the mic thread to the transcriber.
@@ -127,6 +146,9 @@ enum Chunk {
 /// Set `LASTHOPE_DEBUG_AUDIO=1` to save every turn to `debug-audio/`.
 pub fn spawn(cfg: &Config, gate: Gate, choice: MicChoice, on_heard: impl Fn(String, bool) + Send + 'static) -> Result<()> {
     let models = cfg.models_dir.clone();
+    let engine = cfg.asr_engine;
+    set_engine(engine);
+    let fix = Corrections::new(cfg.corrections_path.clone());
     let turn_gap = (cfg.end_of_turn.as_secs_f64() * SAMPLE_RATE as f64) as i64;
     let debug_dir = std::env::var("LASTHOPE_DEBUG_AUDIO")
         .ok()
@@ -135,8 +157,9 @@ pub fn spawn(cfg: &Config, gate: Gate, choice: MicChoice, on_heard: impl Fn(Stri
     let (tx, rx) = std_mpsc::channel::<Chunk>();
     let (init_tx, init_rx) = std_mpsc::channel();
     thread::Builder::new().name("transcriber".into()).spawn(move || {
-        let ears = match Ears::load(&models) {
-            Ok(e) => {
+        let ears = match Ears::load(&models, engine) {
+            Ok(mut e) => {
+                e.fix = Some(fix);
                 let _ = init_tx.send(Ok(()));
                 e
             }
@@ -338,8 +361,7 @@ fn open_mic(pref: Option<&str>) -> Result<(Microphone, String, bool)> {
 }
 
 impl Ears {
-    pub(crate) fn load(models: &Path) -> Result<Self> {
-        let whisper = models.join(WHISPER_DIR);
+    pub(crate) fn load(models: &Path, engine: AsrEngine) -> Result<Self> {
         let file = |p: std::path::PathBuf| -> Result<String> {
             anyhow::ensure!(
                 p.exists(),
@@ -350,14 +372,26 @@ impl Ears {
         };
 
         let mut c = OfflineRecognizerConfig::default();
-        c.model_config.whisper.encoder = Some(file(whisper.join("small.en-encoder.int8.onnx"))?);
-        c.model_config.whisper.decoder = Some(file(whisper.join("small.en-decoder.int8.onnx"))?);
-        c.model_config.whisper.language = Some("en".into());
-        c.model_config.whisper.task = Some("transcribe".into());
-        c.model_config.whisper.tail_paddings = -1;
-        c.model_config.tokens = Some(file(whisper.join("small.en-tokens.txt"))?);
+        match engine {
+            AsrEngine::Whisper => {
+                let dir = models.join(WHISPER_DIR);
+                c.model_config.whisper.encoder = Some(file(dir.join("small.en-encoder.int8.onnx"))?);
+                c.model_config.whisper.decoder = Some(file(dir.join("small.en-decoder.int8.onnx"))?);
+                c.model_config.whisper.language = Some("en".into());
+                c.model_config.whisper.task = Some("transcribe".into());
+                c.model_config.whisper.tail_paddings = -1;
+                c.model_config.tokens = Some(file(dir.join("small.en-tokens.txt"))?);
+            }
+            AsrEngine::Moonshine => {
+                // Moonshine v2: an encoder and one merged decoder
+                let dir = models.join(MOONSHINE_DIR);
+                c.model_config.moonshine.encoder = Some(file(dir.join("encoder_model.ort"))?);
+                c.model_config.moonshine.merged_decoder = Some(file(dir.join("decoder_model_merged.ort"))?);
+                c.model_config.tokens = Some(file(dir.join("tokens.txt"))?);
+            }
+        }
         c.model_config.num_threads = 4;
-        let asr = OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("failed to load Whisper"))?;
+        let asr = OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("failed to load the {engine:?} model"))?;
 
         let mut v = VadModelConfig::default();
         v.silero_vad.model = Some(file(models.join("silero_vad.onnx"))?);
@@ -370,7 +404,7 @@ impl Ears {
         v.num_threads = 1;
         let vad = VoiceActivityDetector::create(&v, 60.0).ok_or_else(|| anyhow!("failed to load VAD"))?;
 
-        Ok(Self { asr, vad })
+        Ok(Self { asr, vad, fix: None })
     }
 
     /// Transcriber thread: the VAD finds speech, segments are gathered into a
@@ -407,7 +441,11 @@ impl Ears {
                 sherpa_onnx::write(&context.to_string_lossy(), lead_in, SAMPLE_RATE);
                 eprintln!("  (saved {}: {text:?})", heard.display());
             }
-            clean_transcript(&text)
+            let text = clean_transcript(&text)?;
+            match &self.fix {
+                Some(fix) => clean_transcript(&fix.apply(&text)),
+                None => Some(text),
+            }
         };
         // a finished turn: passed on, or held once more if it sounds cut off
         type Held = Option<((i64, i64), Option<String>)>;
@@ -625,8 +663,8 @@ mod tests {
     #[test]
     #[ignore]
     fn transcriber_keeps_whole_utterances() {
-        let voice = crate::speech_out::Engine::load(Path::new("./kokoro-multi-lang-v1_0")).unwrap();
-        let ears = Ears::load(Path::new("./models")).unwrap();
+        let voice = crate::speech_out::Engine::load(crate::config::TtsEngine::Kokoro, Path::new("./kokoro-multi-lang-v1_0")).unwrap();
+        let ears = Ears::load(Path::new("./models"), AsrEngine::Whisper).unwrap();
         let (a, rate) = voice.synth("Talk to me.").unwrap().unwrap();
         let (b, _) = voice.synth("Tell me something about Rust and the EVM.").unwrap().unwrap();
         // Real mic level: the user's recordings peak around 0.04-0.08 RMS, Kokoro ~0.6.
@@ -664,7 +702,7 @@ mod tests {
     #[test]
     #[ignore]
     fn vad_onset_lag() {
-        let ears = Ears::load(Path::new("./models")).unwrap();
+        let ears = Ears::load(Path::new("./models"), AsrEngine::Whisper).unwrap();
         let mut files: Vec<_> = std::fs::read_dir("debug-audio").unwrap().flatten().map(|e| e.path()).collect();
         files.sort();
         for f in files {
@@ -740,42 +778,44 @@ mod tests {
     #[test]
     #[ignore]
     fn trailing_off_is_held_then_passed_on() {
-        let voice = crate::speech_out::Engine::load(Path::new("./kokoro-multi-lang-v1_0")).unwrap();
-        let ears = Ears::load(Path::new("./models")).unwrap();
-        let (cut, rate) = voice.synth("Tomorrow I will study the storage layout and").unwrap().unwrap();
-        let (rest, _) = voice.synth("then write a contract that uses it.").unwrap().unwrap();
-        let quiet = |v: &[f32]| v.iter().map(|x| x * 0.08).collect::<Vec<f32>>();
-        let gap = (1.2 * SAMPLE_RATE as f64) as i64;
-        let silence = |secs: f32| vec![0.0; (rate as f32 * secs) as usize];
-        let run = |audio: Vec<f32>| {
-            let (tx, rx) = std_mpsc::channel();
-            for c in audio.chunks(rate as usize / 20) {
-                tx.send(Chunk::Audio { samples: c.to_vec(), rate }).unwrap();
-            }
-            drop(tx);
-            let heard = std::cell::RefCell::new(Vec::new());
-            ears.transcribe_loop(rx, &|t, trailed| heard.borrow_mut().push((t, trailed)), gap, None);
-            ears.vad.reset();
-            heard.into_inner()
-        };
-        // a 2 s pause after "the": longer than a turn, shorter than the hold
-        let mut went_on = silence(0.5);
-        went_on.extend(quiet(&cut));
-        went_on.extend(silence(2.0));
-        went_on.extend(quiet(&rest));
-        went_on.extend(silence(2.0));
-        let heard = run(went_on);
-        println!("went on -> {heard:?}");
-        assert_eq!(heard.len(), 1, "{heard:?}");
-        assert!(!heard[0].1 && heard[0].0.to_lowercase().contains("contract"), "{heard:?}");
-        // nothing follows: passed on, marked trailed
-        let mut stopped = silence(0.5);
-        stopped.extend(quiet(&cut));
-        stopped.extend(silence(6.0));
-        let heard = run(stopped);
-        println!("stopped -> {heard:?}");
-        assert_eq!(heard.len(), 1, "{heard:?}");
-        assert!(heard[0].1, "{heard:?}");
+        let voice = crate::speech_out::Engine::load(crate::config::TtsEngine::Kokoro, Path::new("./kokoro-multi-lang-v1_0")).unwrap();
+        for engine in [AsrEngine::Whisper, AsrEngine::Moonshine] {
+            let ears = Ears::load(Path::new("./models"), engine).unwrap();
+            let (cut, rate) = voice.synth("Tomorrow I will study the storage layout and").unwrap().unwrap();
+            let (rest, _) = voice.synth("then write a contract that uses it.").unwrap().unwrap();
+            let quiet = |v: &[f32]| v.iter().map(|x| x * 0.08).collect::<Vec<f32>>();
+            let gap = (1.2 * SAMPLE_RATE as f64) as i64;
+            let silence = |secs: f32| vec![0.0; (rate as f32 * secs) as usize];
+            let run = |audio: Vec<f32>| {
+                let (tx, rx) = std_mpsc::channel();
+                for c in audio.chunks(rate as usize / 20) {
+                    tx.send(Chunk::Audio { samples: c.to_vec(), rate }).unwrap();
+                }
+                drop(tx);
+                let heard = std::cell::RefCell::new(Vec::new());
+                ears.transcribe_loop(rx, &|t, trailed| heard.borrow_mut().push((t, trailed)), gap, None);
+                ears.vad.reset();
+                heard.into_inner()
+            };
+            // a 2 s pause after "the": longer than a turn, shorter than the hold
+            let mut went_on = silence(0.5);
+            went_on.extend(quiet(&cut));
+            went_on.extend(silence(2.0));
+            went_on.extend(quiet(&rest));
+            went_on.extend(silence(2.0));
+            let heard = run(went_on);
+            println!("{engine:?} went on -> {heard:?}");
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(!heard[0].1 && heard[0].0.to_lowercase().contains("contract"), "{heard:?}");
+            // nothing follows: passed on, marked trailed
+            let mut stopped = silence(0.5);
+            stopped.extend(quiet(&cut));
+            stopped.extend(silence(6.0));
+            let heard = run(stopped);
+            println!("{engine:?} stopped -> {heard:?}");
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(heard[0].1, "{heard:?}");
+        }
     }
 
     #[test]

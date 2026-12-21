@@ -87,8 +87,8 @@
 
   function drawMemory() {
     const s = snap;
-    $('ears').textContent = s.mode === 'voice' ? 'Ears: local' : 'Ears: typed';
-    $('mouth').textContent = s.mode === 'voice' ? 'Voice: local' : 'Voice: printed';
+    $('ears').textContent = s.mode === 'voice' ? `Ears: ${s.engines.ears}` : 'Ears: typed';
+    $('mouth').textContent = s.mode === 'voice' ? `Voice: ${s.engines.voice}` : 'Voice: printed';
     if ($('mission-edit').hidden) $('mission').textContent = s.mission;
 
     // the seven seals: the chain within its current week, and the whole count
@@ -125,10 +125,15 @@
         el('button', { type: 'button', class: 'btn quiet small-text', onclick: (e) => strike(e.target, fact) }, 'Strike out'))
     ) : [el('p', { class: 'empty', style: 'margin:0' }, 'Nothing yet. She learns as you speak.')]));
 
+    // the active engine's voices and pace range (Kokoro or sanoTTS)
     const voice = $('voice');
-    if (!voice.options.length) {
-      voice.append(...s.voices.map((v) => el('option', { value: v.id }, v.name)));
+    const names = s.voices.map((v) => v.name).join('|');
+    if (voice.dataset.names !== names) {
+      voice.replaceChildren(...s.voices.map((v) => el('option', { value: v.id }, v.name)));
+      voice.dataset.names = names;
     }
+    $('pace').min = s.engines.pace.min;
+    $('pace').max = s.engines.pace.max;
     if (document.activeElement !== voice) voice.value = s.settings.voice;
     if (document.activeElement !== $('pace')) $('pace').value = s.settings.pace;
     $('pace-value').textContent = `· ${s.settings.pace}%`;

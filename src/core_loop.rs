@@ -610,12 +610,10 @@ impl Core {
 
     /// Her voice and pace, as last chosen.
     async fn load_settings(&mut self) {
-        let voice = self.memory.setting("voice").await.ok().flatten().and_then(|v| v.parse().ok());
+        let list = crate::speech_out::voice_list();
+        let voice = self.memory.setting(list.setting).await.ok().flatten().and_then(|v| v.parse().ok());
         let speed = self.memory.setting("speed").await.ok().flatten().and_then(|v| v.parse().ok());
-        self.mouth.set_voice(
-            voice.unwrap_or(crate::speech_out::DEFAULT_VOICE),
-            speed.unwrap_or(crate::speech_out::DEFAULT_SPEED),
-        );
+        self.mouth.set_voice(voice.unwrap_or(list.default), speed.unwrap_or(crate::speech_out::DEFAULT_SPEED));
     }
 
     /// Seal any session a crash left open, start this one, and let the rite
@@ -1014,14 +1012,15 @@ impl Core {
     }
 
     async fn set_voice(&mut self, voice: i32, pace: u32) {
-        let Some((_, name)) = crate::speech_out::VOICES.iter().find(|(id, _)| *id == voice) else {
-            self.notice(format!("no voice {voice}"));
+        let list = crate::speech_out::voice_list();
+        let Some(name) = list.name(voice) else {
+            self.notice(format!("{} has no voice {voice}", list.engine));
             return;
         };
-        let speed = pace.clamp(70, 130) as f32 / 100.0;
+        let speed = pace.clamp(list.pace.0, list.pace.1) as f32 / 100.0;
         self.mouth.set_voice(voice, speed);
         let saved = async {
-            self.memory.set_setting("voice", &voice.to_string()).await?;
+            self.memory.set_setting(list.setting, &voice.to_string()).await?;
             self.memory.set_setting("speed", &format!("{speed:.2}")).await
         };
         if let Err(e) = saved.await {
@@ -1824,6 +1823,39 @@ fn missed_intro(q: &Question, lead: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spoken commands survive each set of ears: Kokoro says them, Whisper and
+    /// Moonshine transcribe them, corrections.txt rules apply, and they still
+    /// parse. Needs the models: `cargo test --release commands_through -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn commands_through_both_ears() {
+        use crate::config::{AsrEngine, TtsEngine};
+        use std::path::Path;
+        let voice = crate::speech_out::Engine::load(TtsEngine::Kokoro, Path::new("./kokoro-multi-lang-v1_0")).unwrap();
+        let rules = std::env::temp_dir().join(format!("lasthope-rules-{}.txt", std::process::id()));
+        std::fs::write(&rules, "close the right => close the rite\nclose the write => close the rite\n").unwrap();
+        let fix = crate::corrections::Corrections::new(rules.clone());
+        let said: [(&str, fn(&Spoken) -> bool); 5] = [
+            ("Close the rite.", |s| *s == Spoken::EndSession),
+            ("Begin a ten minute vigil.", |s| *s == Spoken::Vigil(VigilCmd::Start { minutes: Some(10) }, false)),
+            ("Pause the vigil.", |s| *s == Spoken::Vigil(VigilCmd::Pause, false)),
+            ("Read the next page.", |s| *s == Spoken::Read(ReadCmd::Read(Pick::Next))),
+            ("Leave the page.", |s| *s == Spoken::Read(ReadCmd::Leave)),
+        ];
+        for engine in [AsrEngine::Whisper, AsrEngine::Moonshine] {
+            let ears = crate::audio_in::Ears::load(Path::new("./models"), engine).unwrap();
+            for (line, ok) in &said {
+                let (samples, rate) = voice.synth(line).unwrap().unwrap();
+                let rs = sherpa_onnx::LinearResampler::create(rate as i32, 16_000).unwrap();
+                let heard = fix.apply(ears.transcribe(&rs.resample(&samples, true)).trim());
+                let parsed = spoken_command(&heard);
+                println!("{engine:?}: {line:?} -> {heard:?} -> {parsed:?}");
+                assert!(ok(&parsed), "{engine:?}: {line:?} heard as {heard:?} -> {parsed:?}");
+            }
+        }
+        let _ = std::fs::remove_file(rules);
+    }
 
     #[test]
     fn spoken_commands() {

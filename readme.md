@@ -11,13 +11,34 @@ Hearing and speaking run locally; only the language model call goes to the cloud
 
 | Part | What | Where |
 |---|---|---|
-| Ears | Silero VAD waits for you to finish a sentence, Whisper small.en transcribes it | local, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) |
+| Ears | Silero VAD waits for you to finish a sentence, Whisper small.en or Moonshine Tiny transcribes it, `corrections.txt` fixes words it keeps mishearing | local, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) |
 | Mind | Any OpenAI-compatible chat API (Groq, Cerebras, OpenAI, ollama, …) | cloud (or local server) |
-| Voice | [loqui-g2p](https://crates.io/crates/loqui-g2p) turns text into phonemes, Kokoro speaks them | local, sherpa-onnx |
+| Voice | [loqui-g2p](https://crates.io/crates/loqui-g2p) turns text into phonemes; Kokoro (sherpa-onnx) or a [sanoTTS](https://github.com/ampixa/sanoTTS) voice (pure Rust) speaks them | local |
 | Audio I/O | Microphone and speaker | [rodio](https://crates.io/crates/rodio) |
 
 sherpa-onnx ships prebuilt static libraries (onnxruntime included), so there is no cmake,
 no C++ toolchain setup and no dylib to manage: `cargo build` is enough.
+
+**Two sets of engines.** Whisper and Kokoro are the defaults. For a light install, set
+`ASR_ENGINE=moonshine` and `TTS_ENGINE=sano` in `.env`:
+
+| | Default | Light |
+|---|---|---|
+| Ears (`ASR_ENGINE`) | `whisper`: Whisper small.en, int8, ~350 MB | `moonshine`: Moonshine Tiny (English, v2 quantized), ~42 MB |
+| Voice (`TTS_ENGINE`) | `kokoro`: Kokoro 82M, 28 English voices, ~380 MB | `sano`: sanoTTS, two voices, ~3 MB |
+
+The sanoTTS voices are *Heart nano* (104k parameters, distilled from Kokoro's Heart; 24 kHz)
+and *Amy* (1.46M parameters, from the Piper Amy voice; 22 kHz). Both run in pure Rust
+(`src/sano_heart.rs`, `src/sano_amy.rs`, ported from sanoTTS's reference runtime) and read
+the same loqui-g2p phonemes Kokoro does: Heart nano takes them as they are, Amy through
+sanoTTS's mapping to Piper's phoneme ids. The Chamber lists the voices of the engine in use,
+and each engine remembers its own choice.
+
+**Corrections:** `corrections.txt` holds words the ears keep getting wrong, one
+`misheard => meant` per line (whole words, any case; several words allowed, the longest rule
+wins). Every transcript is corrected before spoken commands and the model see it, so
+`close the right => close the rite` makes the command work too. The file is read again
+whenever it changes. Typed input is not corrected.
 
 The microphone is only open while she is listening. It is closed while she thinks or
 speaks, so she never hears herself.
@@ -52,8 +73,11 @@ src/
   main.rs        startup, --text flag, wiring
   config.rs      settings from env / .env
   core_loop.rs   the state machine: Inputs and Commands in, Events out
-  audio_in.rs    mic -> VAD -> Whisper (and the mic gate)
-  speech_out.rs  text -> phonemes -> Kokoro -> speaker, sentence chunking
+  audio_in.rs    mic -> VAD -> Whisper or Moonshine (and the mic gate)
+  corrections.rs corrections.txt: misheard => meant, applied to every transcript
+  speech_out.rs  text -> phonemes -> Kokoro or sanoTTS -> speaker, sentence chunking
+  sano_heart.rs  sanoTTS Heart nano in Rust: phonemes -> durations -> mel -> harmonic-plus-noise synth
+  sano_amy.rs    sanoTTS Amy (piperlite) in Rust: Piper ids -> durations -> latent -> waveform decoder
   llm.rs         OpenAI-compatible client
   persona.rs     loads persona.md, builds each request and its memory context, cleans replies
   rite.rs        the shape of a session: greeting, oath verdict, oath, close (pure state machine)
@@ -87,11 +111,14 @@ sends `Command`s and watches `Event`s:
 ## Setup
 
 1. **Rust** 1.87 or newer.
-2. **Speech models** (~450 MB download):
+2. **Speech models**:
    ```bash
-   ./scripts/fetch-models.sh
+   ./scripts/fetch-models.sh          # the engines .env names (Whisper + Kokoro when unset, ~450 MB download)
+   ./scripts/fetch-models.sh light    # Moonshine Tiny + sanoTTS only (~33 MB download)
+   ./scripts/fetch-models.sh all      # every engine
    ```
-   This puts Kokoro in `./kokoro-multi-lang-v1_0` and Whisper + VAD in `./models` (both gitignored).
+   Kokoro goes in `./kokoro-multi-lang-v1_0`; Whisper, Moonshine, the VAD and the sanoTTS
+   voices (`sano/`) in `./models` (all gitignored).
 3. **LLM settings**: copy `.env.example` to `.env` and fill in the three values.
    ```bash
    LLM_BASE_URL=https://api.groq.com/openai/v1
@@ -100,7 +127,8 @@ sends `Command`s and watches `Event`s:
    ```
    Real environment variables override `.env`. To switch providers, change these three.
    Optional: `LLM_TEMPERATURE` (default 0.8), `PERSONA_PATH` (default `./persona.md`),
-   `MIC_DEVICE`, `END_OF_TURN_MS`, `BOOKS_DIR` (see `.env.example`).
+   `MIC_DEVICE`, `END_OF_TURN_MS`, `BOOKS_DIR`, `ASR_ENGINE`, `TTS_ENGINE`,
+   `CORRECTIONS_PATH` (see `.env.example`).
 
 ## Run
 
@@ -109,7 +137,12 @@ cargo run --release            # voice: speak into the mic; the web UI at http:/
 cargo run --release -- --text  # type instead: stdin replaces the mic, stdout the speaker
 cargo run --release -- --no-ui # no web UI: the program ends when the rite closes
 cargo run --release -- --mics  # list microphones and show which one she will use
+cargo run --release -- --hear debug-audio/heard-*.wav   # transcribe recordings, timed (ASR_ENGINE)
+cargo run --release -- --say "Good evening." --voice 1 --out amy.wav   # her voice to a WAV, timed (TTS_ENGINE)
 ```
+
+`--hear` and `--say` need no LLM settings; they show what an engine makes of real audio
+and how fast. `--voice` takes the numbers the Chamber lists (sanoTTS: 0 Heart nano, 1 Amy).
 
 `--text` loads no speech models, so it starts instantly and works without audio hardware.
 Typed lines wait until she has finished replying, so you can also pipe a script:
@@ -250,7 +283,7 @@ Open **http://localhost:7700** while she runs. Plain HTML, CSS and JavaScript se
   Close (or Open) the rite, the vigil with its length, a field to speak to her in writing,
   the great work (renamable), the seven seals of the chain, the due oath with Kept / Broken,
   what she knows of you (strike out a fact with two presses), and her nature: voice
-  (Kokoro's English voices), pace of speech, the microphone (automatic, the system
+  (the voices of the engine in use: Kokoro's English voices, or sanoTTS's two), pace of speech, the microphone (automatic, the system
   default, or one by name, with the one she listens through), whether she speaks first.
 - **Grimoire**: the shelf (each book with its pages and your place, scans and unreadable
   files marked; *Read this book*; *Read the shelf again* after adding or changing PDFs), the
@@ -302,5 +335,11 @@ Ctrl-C closes the session (summary included); a second Ctrl-C quits at once.
 
 ```bash
 cargo test --release                    # unit tests
-cargo test --release -- --ignored       # + Kokoro -> Whisper round trip (needs the models)
+cargo test --release -- --ignored       # + Kokoro -> Whisper round trip and the sanoTTS checks (need the models)
 ```
+
+The ignored tests also run the mid-sentence hold and the spoken commands through both
+Whisper and Moonshine. The sanoTTS ports were checked against sanoTTS's own Python runtime
+on the same phoneme ids (correlation above 0.99999 for both voices); to repeat that, write
+its output as `heart/heart-<i>.{ids,f32}` and `amy/ref-<i>.f32` under a folder and run the
+ignored tests with `SANO_CHECK_DIR` pointing at it (without it, the comparison is skipped).

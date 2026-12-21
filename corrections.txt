@@ -1,0 +1,13 @@
+# Words the ears keep mishearing, fixed in every transcript before spoken
+# commands and the model see it. One rule per line:
+#
+#   misheard => meant
+#
+# Whole words only, any case; a rule may be several words. The longest rule
+# wins. This file is read again whenever it changes, no restart needed.
+# Remove the "#" in front of a rule to turn it on.
+
+# icerium => Ethereum
+# twinned edition => second edition
+# virgil => vigil
+# close the right => close the rite

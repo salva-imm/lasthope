@@ -14,13 +14,35 @@ pub struct LlmConfig {
     pub model: String,
 }
 
+/// What turns speech into text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsrEngine {
+    /// Whisper small.en: the most accurate, ~350 MB.
+    Whisper,
+    /// Moonshine Tiny (English): ~42 MB, faster, a little less accurate.
+    Moonshine,
+}
+
+/// What speaks her replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsEngine {
+    /// Kokoro 82M: 28 English voices, ~400 MB.
+    Kokoro,
+    /// sanoTTS: two tiny voices (amy, heart-nano), ~3 MB.
+    Sano,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub llm: LlmConfig,
     /// Kokoro model directory (model.onnx, voices.bin, tokens.txt).
     pub kokoro_dir: PathBuf,
-    /// Directory holding silero_vad.onnx and the sherpa-onnx Whisper model.
+    /// Directory holding silero_vad.onnx, the ASR models and `sano/` (the sanoTTS voices).
     pub models_dir: PathBuf,
+    pub asr_engine: AsrEngine,
+    pub tts_engine: TtsEngine,
+    /// `misheard => meant` rules applied to every transcript.
+    pub corrections_path: PathBuf,
     /// Her character: the system prompt, re-read on every request.
     pub persona_path: PathBuf,
     /// Sampling temperature (variety of her replies).
@@ -41,6 +63,15 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
+        Self::load_with(true)
+    }
+
+    /// The speech settings only: no LLM needed (`--hear`, `--say`).
+    pub fn load_speech() -> Result<Self> {
+        Self::load_with(false)
+    }
+
+    fn load_with(need_llm: bool) -> Result<Self> {
         let dotenv = read_dotenv(".env");
         let get = |key: &str| -> Option<String> {
             std::env::var(key)
@@ -52,7 +83,7 @@ impl Config {
 
         let required = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"];
         let missing: Vec<&str> = required.iter().copied().filter(|k| get(k).is_none()).collect();
-        if !missing.is_empty() {
+        if need_llm && !missing.is_empty() {
             bail!(
                 "missing settings: {}. Set them in the environment or in a .env file \
                  (see .env.example).",
@@ -62,12 +93,23 @@ impl Config {
 
         Ok(Self {
             llm: LlmConfig {
-                base_url: get("LLM_BASE_URL").unwrap().trim_end_matches('/').to_string(),
-                api_key: get("LLM_API_KEY").unwrap(),
-                model: get("LLM_MODEL").unwrap(),
+                base_url: get("LLM_BASE_URL").unwrap_or_default().trim_end_matches('/').to_string(),
+                api_key: get("LLM_API_KEY").unwrap_or_default(),
+                model: get("LLM_MODEL").unwrap_or_default(),
             },
             kokoro_dir: get("KOKORO_DIR").unwrap_or("./kokoro-multi-lang-v1_0".into()).into(),
             models_dir: get("MODELS_DIR").unwrap_or("./models".into()).into(),
+            asr_engine: match get("ASR_ENGINE").map(|e| e.to_lowercase()).as_deref() {
+                None | Some("whisper") => AsrEngine::Whisper,
+                Some("moonshine") => AsrEngine::Moonshine,
+                Some(e) => bail!("ASR_ENGINE must be whisper or moonshine, got {e:?}"),
+            },
+            tts_engine: match get("TTS_ENGINE").map(|e| e.to_lowercase()).as_deref() {
+                None | Some("kokoro") => TtsEngine::Kokoro,
+                Some("sano" | "sanotts") => TtsEngine::Sano,
+                Some(e) => bail!("TTS_ENGINE must be kokoro or sano, got {e:?}"),
+            },
+            corrections_path: get("CORRECTIONS_PATH").unwrap_or("./corrections.txt".into()).into(),
             persona_path: get("PERSONA_PATH").unwrap_or("./persona.md".into()).into(),
             temperature: match get("LLM_TEMPERATURE") {
                 None => 0.8,

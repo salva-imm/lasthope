@@ -1,13 +1,17 @@
-//! Her voice: text -> loqui-g2p phonemes -> Kokoro (sherpa-onnx) -> rodio.
+//! Her voice: text -> loqui-g2p phonemes -> a TTS engine -> rodio.
 //!
-//! A dedicated thread owns the TTS engine and the speaker. Replies are split
+//! Two engines read the same phonemes: Kokoro (sherpa-onnx, 28 voices,
+//! ~400 MB) and sanoTTS (two tiny voices in pure Rust, ~3 MB). TTS_ENGINE
+//! picks one at start.
+//!
+//! A dedicated thread owns the engine and the speaker. Replies are split
 //! into sentences; the next sentence is synthesized while the previous one
 //! plays, and speech can be cut off at any moment through a cancel flag.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -18,26 +22,73 @@ use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 use tokio::sync::oneshot;
 
-use crate::config::Config;
+use crate::config::{Config, TtsEngine};
+use crate::sano_amy::Amy;
+use crate::sano_heart::HeartNano;
 
-/// Kokoro speaker id (2 = Bella, the voice used so far) and pace, until changed.
-pub const DEFAULT_VOICE: i32 = 2;
 pub const DEFAULT_SPEED: f32 = 1.0;
-pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.7..=1.3;
+
+/// The voices one engine offers, and how fast it may be made to speak.
+pub struct VoiceList {
+    pub engine: &'static str,
+    pub voices: &'static [(i32, &'static str)],
+    pub default: i32,
+    /// Pace in percent (100 = the voice's own pace).
+    pub pace: (u32, u32),
+    /// Where the chosen voice is kept (each engine remembers its own).
+    pub setting: &'static str,
+}
+
+impl VoiceList {
+    pub fn name(&self, id: i32) -> Option<&'static str> {
+        self.voices.iter().find(|(v, _)| *v == id).map(|(_, n)| *n)
+    }
+}
 
 /// The English speakers of kokoro-multi-lang-v1_0 (ids 0-27, in voices.bin
 /// order). The rest of its 53 voices are other languages, which our English
 /// phonemizer cannot feed.
-pub const VOICES: &[(i32, &str)] = &[
-    (0, "Alloy (US)"), (1, "Aoede (US)"), (2, "Bella (US)"), (3, "Heart (US)"),
-    (4, "Jessica (US)"), (5, "Kore (US)"), (6, "Nicole (US)"), (7, "Nova (US)"),
-    (8, "River (US)"), (9, "Sarah (US)"), (10, "Sky (US)"), (11, "Adam (US, male)"),
-    (12, "Echo (US, male)"), (13, "Eric (US, male)"), (14, "Fenrir (US, male)"),
-    (15, "Liam (US, male)"), (16, "Michael (US, male)"), (17, "Onyx (US, male)"),
-    (18, "Puck (US, male)"), (19, "Santa (US, male)"), (20, "Alice (UK)"), (21, "Emma (UK)"),
-    (22, "Isabella (UK)"), (23, "Lily (UK)"), (24, "Daniel (UK, male)"),
-    (25, "Fable (UK, male)"), (26, "George (UK, male)"), (27, "Lewis (UK, male)"),
-];
+const KOKORO: VoiceList = VoiceList {
+    engine: "Kokoro",
+    voices: &[
+        (0, "Alloy (US)"), (1, "Aoede (US)"), (2, "Bella (US)"), (3, "Heart (US)"),
+        (4, "Jessica (US)"), (5, "Kore (US)"), (6, "Nicole (US)"), (7, "Nova (US)"),
+        (8, "River (US)"), (9, "Sarah (US)"), (10, "Sky (US)"), (11, "Adam (US, male)"),
+        (12, "Echo (US, male)"), (13, "Eric (US, male)"), (14, "Fenrir (US, male)"),
+        (15, "Liam (US, male)"), (16, "Michael (US, male)"), (17, "Onyx (US, male)"),
+        (18, "Puck (US, male)"), (19, "Santa (US, male)"), (20, "Alice (UK)"), (21, "Emma (UK)"),
+        (22, "Isabella (UK)"), (23, "Lily (UK)"), (24, "Daniel (UK, male)"),
+        (25, "Fable (UK, male)"), (26, "George (UK, male)"), (27, "Lewis (UK, male)"),
+    ],
+    default: 2, // Bella, the voice used so far
+    pace: (70, 130),
+    setting: "voice",
+};
+
+const SANO: VoiceList = VoiceList {
+    engine: "sanoTTS",
+    voices: &[(SANO_HEART, "Heart nano (US, 104k)"), (SANO_AMY, "Amy (US, 1.46M)")],
+    default: SANO_HEART,
+    pace: (70, 130),
+    setting: "voice.sano",
+};
+const SANO_HEART: i32 = 0;
+const SANO_AMY: i32 = 1;
+
+static ENGINE: OnceLock<TtsEngine> = OnceLock::new();
+
+/// Choose the engine for this run (before the voice thread starts).
+pub fn set_engine(engine: TtsEngine) {
+    let _ = ENGINE.set(engine);
+}
+
+/// The active engine's voices (Kokoro's until `set_engine` says otherwise).
+pub fn voice_list() -> &'static VoiceList {
+    match ENGINE.get() {
+        Some(TtsEngine::Sano) => &SANO,
+        _ => &KOKORO,
+    }
+}
 
 /// Which voice and pace she speaks with; changeable while she runs.
 pub struct VoiceSettings {
@@ -46,18 +97,17 @@ pub struct VoiceSettings {
     speed: AtomicU32,
 }
 
-impl Default for VoiceSettings {
-    fn default() -> Self {
-        Self { sid: AtomicI32::new(DEFAULT_VOICE), speed: AtomicU32::new(DEFAULT_SPEED.to_bits()) }
-    }
-}
-
 impl VoiceSettings {
-    pub fn set(&self, sid: i32, speed: f32) {
-        if VOICES.iter().any(|(id, _)| *id == sid) {
+    fn new(list: &VoiceList) -> Self {
+        Self { sid: AtomicI32::new(list.default), speed: AtomicU32::new(DEFAULT_SPEED.to_bits()) }
+    }
+
+    fn set(&self, list: &VoiceList, sid: i32, speed: f32) {
+        if list.name(sid).is_some() {
             self.sid.store(sid, Ordering::Relaxed);
         }
-        let speed = speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
+        let (lo, hi) = list.pace;
+        let speed = speed.clamp(lo as f32 / 100.0, hi as f32 / 100.0);
         self.speed.store(speed.to_bits(), Ordering::Relaxed);
     }
 
@@ -93,15 +143,20 @@ pub struct Voice {
 }
 
 impl Voice {
-    /// Load Kokoro and the phonemizer on a dedicated thread.
+    /// Load the engine and the phonemizer on a dedicated thread.
     pub fn spawn(cfg: &Config) -> Result<Self> {
-        let dir = cfg.kokoro_dir.clone();
-        let settings = Arc::new(VoiceSettings::default());
+        set_engine(cfg.tts_engine);
+        let dir = match cfg.tts_engine {
+            TtsEngine::Kokoro => cfg.kokoro_dir.clone(),
+            TtsEngine::Sano => cfg.models_dir.join("sano"),
+        };
+        let kind = cfg.tts_engine;
+        let settings = Arc::new(VoiceSettings::new(voice_list()));
         let engine_settings = settings.clone();
         let (jobs, rx) = std_mpsc::channel::<Job>();
         let (init_tx, init_rx) = std_mpsc::channel();
         thread::Builder::new().name("voice".into()).spawn(move || {
-            let engine = match Engine::load(&dir) {
+            let engine = match Engine::load(kind, &dir) {
                 Ok(mut e) => {
                     e.settings = engine_settings;
                     let _ = init_tx.send(Ok(()));
@@ -145,38 +200,65 @@ impl Mouth for Voice {
     }
 
     fn set_voice(&self, sid: i32, speed: f32) {
-        self.settings.set(sid, speed);
+        self.settings.set(voice_list(), sid, speed);
     }
 }
 
+enum Tts {
+    Kokoro(OfflineTts),
+    Sano { heart: Box<HeartNano>, amy: Box<Amy> },
+}
+
 pub(crate) struct Engine {
-    tts: OfflineTts,
+    tts: Tts,
     g2p: G2p,
     settings: Arc<VoiceSettings>,
 }
 
 impl Engine {
-    pub(crate) fn load(dir: &Path) -> Result<Self> {
+    /// `dir`: the Kokoro folder, or the folder holding sanoTTS's `heart-nano/` and `amy/`.
+    pub(crate) fn load(kind: TtsEngine, dir: &Path) -> Result<Self> {
         let file = |name: &str| -> Result<String> {
             let p = dir.join(name);
-            anyhow::ensure!(
-                p.exists(),
-                "missing Kokoro file {} (run scripts/fetch-models.sh)",
-                p.display()
-            );
+            anyhow::ensure!(p.exists(), "missing voice file {} (run scripts/fetch-models.sh)", p.display());
             Ok(p.to_string_lossy().into_owned())
         };
-        let mut c = OfflineTtsConfig::default();
-        c.model.kokoro.model = Some(file("model.onnx")?);
-        c.model.kokoro.voices = Some(file("voices.bin")?);
-        c.model.kokoro.tokens = Some(file("tokens.txt")?);
-        c.model.kokoro.length_scale = 1.0;
-        c.model.num_threads = 4;
-        c.max_num_sentences = 1;
-        let tts = OfflineTts::create(&c).ok_or_else(|| anyhow!("failed to load Kokoro"))?;
+        let tts = match kind {
+            TtsEngine::Kokoro => {
+                let mut c = OfflineTtsConfig::default();
+                c.model.kokoro.model = Some(file("model.onnx")?);
+                c.model.kokoro.voices = Some(file("voices.bin")?);
+                c.model.kokoro.tokens = Some(file("tokens.txt")?);
+                c.model.kokoro.length_scale = 1.0;
+                c.model.num_threads = 4;
+                c.max_num_sentences = 1;
+                Tts::Kokoro(OfflineTts::create(&c).ok_or_else(|| anyhow!("failed to load Kokoro"))?)
+            }
+            TtsEngine::Sano => {
+                file("heart-nano/front_q8.bin")?;
+                file("amy/manifest.json")?;
+                Tts::Sano {
+                    heart: Box::new(HeartNano::load(&dir.join("heart-nano")).context("loading sanoTTS heart-nano")?),
+                    amy: Box::new(Amy::load(&dir.join("amy")).context("loading sanoTTS amy")?),
+                }
+            }
+        };
         let g2p = G2p::new(Dialect::American, OovFallback::Neural)
             .map_err(|e| anyhow!("failed to load phonemizer: {e:?}"))?;
-        Ok(Self { tts, g2p, settings: Arc::default() })
+        let list = match kind {
+            TtsEngine::Kokoro => &KOKORO,
+            TtsEngine::Sano => &SANO,
+        };
+        Ok(Self { tts, g2p, settings: Arc::new(VoiceSettings::new(list)) })
+    }
+
+    /// Choose voice and pace directly (tests and `--say`).
+    pub(crate) fn set_voice(&self, sid: i32, speed: f32) {
+        let list = match self.tts {
+            Tts::Kokoro(_) => &KOKORO,
+            Tts::Sano { .. } => &SANO,
+        };
+        self.settings.set(list, sid, speed);
     }
 
     /// One sentence -> samples at the model's sample rate.
@@ -186,17 +268,37 @@ impl Engine {
             return Ok(None);
         }
         let (sid, speed) = self.settings.get();
-        let cfg = GenerationConfig {
-            sid,
-            speed,
-            phoneme_codepoints: Some(vec![phonemes.chars().map(|c| c as i32).collect()]),
-            ..Default::default()
-        };
-        let audio = self
-            .tts
-            .generate_with_config::<fn(&[f32], f32) -> bool>("", &cfg, None)
-            .ok_or_else(|| anyhow!("speech synthesis failed for {sentence:?}"))?;
-        Ok(Some((audio.samples().to_vec(), audio.sample_rate() as u32)))
+        match &self.tts {
+            Tts::Kokoro(tts) => {
+                let cfg = GenerationConfig {
+                    sid,
+                    speed,
+                    phoneme_codepoints: Some(vec![phonemes.chars().map(|c| c as i32).collect()]),
+                    ..Default::default()
+                };
+                let audio = tts
+                    .generate_with_config::<fn(&[f32], f32) -> bool>("", &cfg, None)
+                    .ok_or_else(|| anyhow!("speech synthesis failed for {sentence:?}"))?;
+                Ok(Some((audio.samples().to_vec(), audio.sample_rate() as u32)))
+            }
+            // pace is the inverse of how long each sound lasts
+            Tts::Sano { heart, amy } => {
+                let (samples, rate) = if sid == SANO_AMY {
+                    let ids = amy.ids(&phonemes);
+                    if ids.len() <= 3 {
+                        return Ok(None); // only the framing: nothing it can say
+                    }
+                    (amy.synth(&ids, 1.0 / speed)?, amy.sample_rate())
+                } else {
+                    let ids = heart.ids(&phonemes);
+                    if ids.is_empty() {
+                        return Ok(None);
+                    }
+                    (heart.synth(&ids, 1.0 / speed, crate::sano_heart::DEFAULT_SEED)?, HeartNano::SAMPLE_RATE)
+                };
+                Ok((!samples.is_empty()).then_some((samples, rate)))
+            }
+        }
     }
 
     fn speak(&self, text: &str, cancel: &AtomicBool) -> Result<()> {
@@ -234,7 +336,7 @@ impl Engine {
         Ok(())
     }
 
-    fn save_wav(&self, text: &str, path: &Path) -> Result<()> {
+    pub(crate) fn save_wav(&self, text: &str, path: &Path) -> Result<()> {
         let mut all = Vec::new();
         let mut rate = 0;
         for sentence in split_sentences(&for_speech(text)) {
@@ -379,8 +481,8 @@ mod tests {
     #[test]
     #[ignore]
     fn voice_round_trip_through_whisper() {
-        let engine = Engine::load(Path::new("./kokoro-multi-lang-v1_0")).unwrap();
-        let ears = crate::audio_in::Ears::load(Path::new("./models")).unwrap();
+        let engine = Engine::load(TtsEngine::Kokoro, Path::new("./kokoro-multi-lang-v1_0")).unwrap();
+        let ears = crate::audio_in::Ears::load(Path::new("./models"), crate::config::AsrEngine::Whisper).unwrap();
         let said = "Did you keep your oath? Twenty five minutes of Rust and the EVM, Lasthope.";
         let mut heard = Vec::new();
         for sentence in split_sentences(&for_speech(said)) {

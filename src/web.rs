@@ -28,7 +28,6 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::core_loop::{Command, CoreHandle, Input};
 use crate::memory::Memory;
 use crate::audio_in::MicChoice;
-use crate::speech_out::VOICES;
 
 const COOKIE: &str = "lasthope_key";
 /// Longest line accepted from the "speak in writing" field.
@@ -267,7 +266,13 @@ async fn chamber(State(app): State<App>) -> Result<Json<Value>, Failure> {
     let pending = m.pending_oath(today, live.session.unwrap_or(0)).await?;
     let upcoming = m.upcoming_oath(today).await?;
     let focus = m.focus_on(today).await?;
-    let voice: i32 = m.setting("voice").await?.and_then(|v| v.parse().ok()).unwrap_or(crate::speech_out::DEFAULT_VOICE);
+    let list = crate::speech_out::voice_list();
+    let voice: i32 = m
+        .setting(list.setting)
+        .await?
+        .and_then(|v| v.parse().ok())
+        .filter(|v| list.name(*v).is_some())
+        .unwrap_or(list.default);
     let choice = app.mics.get();
     let mics = match tokio::task::spawn_blocking(move || crate::audio_in::mics(choice.as_deref())).await {
         Ok(Ok(found)) => json!(found),
@@ -292,7 +297,12 @@ async fn chamber(State(app): State<App>) -> Result<Json<Value>, Failure> {
             "speaks_first": m.speaks_first().await?,
         },
         "mics": mics,
-        "voices": VOICES.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "voices": list.voices.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "engines": {
+            "ears": crate::audio_in::engine_name(),
+            "voice": list.engine,
+            "pace": { "min": list.pace.0, "max": list.pace.1 },
+        },
     })))
 }
 
