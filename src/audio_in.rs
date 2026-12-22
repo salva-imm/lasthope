@@ -36,6 +36,7 @@ use serde::Serialize;
 
 use crate::config::{AsrEngine, Config};
 use crate::corrections::Corrections;
+use crate::route::Route;
 
 const SAMPLE_RATE: i32 = 16_000;
 pub const WHISPER_DIR: &str = "sherpa-onnx-whisper-small.en";
@@ -128,11 +129,16 @@ pub(crate) struct Ears {
     fix: Option<Corrections>,
 }
 
-/// Audio handed from the mic thread to the transcriber.
-enum Chunk {
-    /// Mono samples at `rate` Hz.
+/// Audio handed to the transcriber, from this machine's mic or a browser.
+pub(crate) enum Chunk {
+    /// Mono samples at `rate` Hz from the native mic (the VAD runs here).
     Audio { samples: Vec<f32>, rate: u32 },
-    /// The mic was closed: drop any half-heard utterance.
+    /// A stretch of speech the browser's VAD found: 16 kHz samples starting
+    /// at `start` on the browser's timeline (samples since it began listening).
+    Segment { start: i64, samples: Vec<f32> },
+    /// Where the browser's timeline is now, and whether its VAD hears speech.
+    Tick { now: i64, speaking: bool },
+    /// The mic was closed (or the source changed): drop any half-heard utterance.
     Closed,
 }
 
@@ -144,7 +150,13 @@ enum Chunk {
 /// VAD and Whisper. Slow transcription can therefore never lose speech.
 ///
 /// Set `LASTHOPE_DEBUG_AUDIO=1` to save every turn to `debug-audio/`.
-pub fn spawn(cfg: &Config, gate: Gate, choice: MicChoice, on_heard: impl Fn(String, bool) + Send + 'static) -> Result<()> {
+pub fn spawn(
+    cfg: &Config,
+    gate: Gate,
+    choice: MicChoice,
+    route: Route,
+    on_heard: impl Fn(String, bool) + Send + 'static,
+) -> Result<()> {
     let models = cfg.models_dir.clone();
     let engine = cfg.asr_engine;
     set_engine(engine);
@@ -155,6 +167,7 @@ pub fn spawn(cfg: &Config, gate: Gate, choice: MicChoice, on_heard: impl Fn(Stri
         .filter(|v| !v.is_empty() && v != "0")
         .map(|_| PathBuf::from("debug-audio"));
     let (tx, rx) = std_mpsc::channel::<Chunk>();
+    route.set_ears(tx.clone());
     let (init_tx, init_rx) = std_mpsc::channel();
     thread::Builder::new().name("transcriber".into()).spawn(move || {
         let ears = match Ears::load(&models, engine) {
@@ -173,17 +186,22 @@ pub fn spawn(cfg: &Config, gate: Gate, choice: MicChoice, on_heard: impl Fn(Stri
     init_rx.recv().context("transcriber thread died while loading")??;
     thread::Builder::new()
         .name("mic".into())
-        .spawn(move || capture_loop(&gate, &tx, &choice))?;
+        .spawn(move || capture_loop(&gate, &tx, &choice, &route))?;
     Ok(())
 }
 
 /// Mic thread: open the mic while the gate is open, forward 50 ms mono chunks.
 /// A new choice of mic closes the input at once and opens the chosen one.
-fn capture_loop(gate: &Gate, tx: &std_mpsc::Sender<Chunk>, choice: &MicChoice) {
+/// While a browser is her mic, this machine's mic stays closed.
+fn capture_loop(gate: &Gate, tx: &std_mpsc::Sender<Chunk>, choice: &MicChoice, route: &Route) {
     let mut announced = None;
     let mut warned = None;
     loop {
         gate.wait_open();
+        if route.is_browser() {
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         // chosen on every opening, so plugging headphones in or out is followed
         let (pref, generation) = choice.snapshot();
         let (mut mic, name, missing) = match open_mic(pref.as_deref()) {
@@ -218,7 +236,7 @@ fn capture_loop(gate: &Gate, tx: &std_mpsc::Sender<Chunk>, choice: &MicChoice) {
                 }
                 mono.push(sum / channels as f32);
             }
-            if !gate.is_open() || choice.generation() != generation {
+            if !gate.is_open() || choice.generation() != generation || route.is_browser() {
                 break;
             }
             if tx.send(Chunk::Audio { samples: mono, rate }).is_err() {
@@ -467,6 +485,19 @@ impl Ears {
         for chunk in rx {
             let (samples, rate) = match chunk {
                 Chunk::Audio { samples, rate } => (samples, rate),
+                // the browser's VAD already found the speech: gather it into turns here
+                Chunk::Segment { start, samples } => {
+                    history.put(start, &samples);
+                    turn.add_segment(start, samples.len() as i64);
+                    continue;
+                }
+                Chunk::Tick { now, speaking } => {
+                    let gap = if turn.held { turn_gap + HOLD } else { turn_gap };
+                    if let Some(span) = turn.take_if_done(now, speaking, gap) {
+                        finish(span, &mut turn, &mut held, &history, &mut saved);
+                    }
+                    continue;
+                }
                 Chunk::Closed => {
                     // mic closed mid-turn (she started speaking, muted, ...): drop it
                     self.vad.reset();
@@ -554,6 +585,28 @@ impl History {
             self.samples.drain(..drop);
             self.first += drop as i64;
         }
+    }
+
+    /// Place a browser segment at `start`: silence fills a gap before it, and
+    /// it overwrites anything it overlaps (timelines jitter by a few ms).
+    fn put(&mut self, start: i64, samples: &[f32]) {
+        let end = self.end();
+        if start - end > HISTORY as i64 {
+            self.samples.clear();
+            self.first = start;
+        } else if start > end {
+            self.samples.resize(self.samples.len() + (start - end) as usize, 0.0);
+        }
+        let from = start.max(self.first);
+        let skip = (from - start) as usize;
+        if skip >= samples.len() {
+            return;
+        }
+        let at = (from - self.first) as usize;
+        let overlap = (self.samples.len() - at).min(samples.len() - skip);
+        self.samples[at..at + overlap].copy_from_slice(&samples[skip..skip + overlap]);
+        let rest = &samples[skip + overlap..];
+        self.push(rest);
     }
 
     /// VAD position just after the newest sample.
@@ -837,6 +890,53 @@ mod tests {
         let end = (2 * HISTORY + 10) as i64;
         assert_eq!(h.slice(end - 10, end), &[2.0; 10]);
         assert!(h.slice(0, 5).is_empty()); // trimmed away
+    }
+
+    #[test]
+    fn browser_segments_land_at_their_place() {
+        let mut h = History::default();
+        h.put(100, &[1.0; 50]); // a gap before it becomes silence
+        assert_eq!(h.end(), 150);
+        assert_eq!(h.slice(0, 100), &[0.0; 100][..]);
+        assert_eq!(h.slice(100, 150), &[1.0; 50][..]);
+        h.put(140, &[2.0; 20]); // overlaps the tail: overwrites, then extends
+        assert_eq!(h.end(), 160);
+        assert_eq!(h.slice(130, 140), &[1.0; 10][..]);
+        assert_eq!(h.slice(140, 160), &[2.0; 20][..]);
+        h.put(160 + 2 * HISTORY as i64, &[3.0; 5]); // far later: starts afresh
+        assert_eq!(h.first, 160 + 2 * HISTORY as i64);
+        assert_eq!(h.samples, vec![3.0; 5]);
+    }
+
+    /// The browser path: two segments with a thinking pause make one turn,
+    /// passed on once the ticks show a long enough silence.
+    #[test]
+    #[ignore]
+    fn browser_segments_make_turns() {
+        let voice = crate::speech_out::Engine::load(crate::config::TtsEngine::Kokoro, Path::new("./kokoro-multi-lang-v1_0")).unwrap();
+        let ears = Ears::load(Path::new("./models"), AsrEngine::Moonshine).unwrap();
+        let to16k = |text: &str| {
+            let (v, rate) = voice.synth(text).unwrap().unwrap();
+            let r = LinearResampler::create(rate as i32, SAMPLE_RATE).unwrap();
+            r.resample(&v.iter().map(|x| x * 0.08).collect::<Vec<f32>>(), true)
+        };
+        let (a, b) = (to16k("Talk to me."), to16k("Tell me something about Rust."));
+        let gap = (1.2 * SAMPLE_RATE as f64) as i64;
+        let (tx, rx) = std_mpsc::channel();
+        let b_start = a.len() as i64 + SAMPLE_RATE as i64 * 9 / 10;
+        let b_end = b_start + b.len() as i64;
+        tx.send(Chunk::Segment { start: 0, samples: a.clone() }).unwrap();
+        tx.send(Chunk::Tick { now: b_start - 100, speaking: false }).unwrap(); // a thinking pause
+        tx.send(Chunk::Segment { start: b_start, samples: b }).unwrap();
+        tx.send(Chunk::Tick { now: b_end + gap / 2, speaking: false }).unwrap(); // not yet
+        tx.send(Chunk::Tick { now: b_end + gap, speaking: false }).unwrap(); // done
+        drop(tx);
+        let heard = std::cell::RefCell::new(Vec::new());
+        ears.transcribe_loop(rx, &|t, trailed| heard.borrow_mut().push((t, trailed)), gap, None);
+        let heard = heard.into_inner();
+        println!("{heard:?}");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].0.to_lowercase().contains("rust"), "{heard:?}");
     }
 
     #[test]

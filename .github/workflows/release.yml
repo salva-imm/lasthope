@@ -15,48 +15,47 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          # Raspberry Pi 4 / 5 with the 64-bit Raspberry Pi OS (Bookworm or newer)
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
+          - { name: linux-x64, targets: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          # Raspberry Pi 3 / 4 / 5 with the 64-bit Raspberry Pi OS (Bookworm or newer)
+          - { name: linux-arm64, targets: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          # both Macs on one runner: macOS runners are the scarce ones
+          - { name: macos, targets: aarch64-apple-darwin x86_64-apple-darwin, os: macos-latest }
+          - { name: windows-x64, targets: x86_64-pc-windows-msvc, os: windows-2022 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
       - name: Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libssl-dev pkg-config
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         shell: bash
         run: |
-          name="lasthope-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          exe=lasthope; [ "$RUNNER_OS" = Windows ] && exe=lasthope.exe
-          cp "target/${{ matrix.target }}/release/$exe" "dist/$name/"
-          cp -R ui persona.md corrections.txt .env.example readme.md LICENSE.md LICENSES "dist/$name/"
-          cd dist
-          if [ "$RUNNER_OS" = Windows ]; then
-            7z a -tzip "$name.zip" "$name" >/dev/null
-          else
-            tar czf "$name.tar.gz" "$name"
-          fi
+          for target in ${{ matrix.targets }}; do
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            name="lasthope-${GITHUB_REF_NAME}-$target"
+            mkdir -p "dist/$name"
+            exe=lasthope; [ "$RUNNER_OS" = Windows ] && exe=lasthope.exe
+            cp "target/$target/release/$exe" "dist/$name/"
+            cp -R ui persona.md corrections.txt .env.example readme.md LICENSE.md LICENSES "dist/$name/"
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
+            else
+              (cd dist && tar czf "$name.tar.gz" "$name")
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: |
             dist/*.tar.gz
             dist/*.zip

@@ -229,3 +229,14 @@ button:disabled { cursor: default; opacity: .45; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* voice-link.js: a browser as her mic and speaker */
+.voice-link {
+  position: fixed; right: 16px; bottom: 16px; z-index: 50; max-width: min(420px, calc(100vw - 32px));
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  background: var(--panel); border: 1px solid var(--line-strong); font-size: 12px; color: var(--ash);
+}
+.voice-link .vl-text { flex: 1; }
+.voice-link .vl-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.voice-link[data-state="listening"] .vl-dot { background: var(--gold); }
+.voice-link[data-state="hearing"] .vl-dot { background: var(--blood); }

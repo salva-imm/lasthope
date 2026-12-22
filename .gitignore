@@ -30,3 +30,6 @@
 # half-finished model downloads (lasthope fetches models on first run)
 *.download
 *.unpacking/
+
+# local builds (scripts/build-pi.sh)
+/dist

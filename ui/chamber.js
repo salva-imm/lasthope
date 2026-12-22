@@ -140,6 +140,23 @@
     $('speaks-first').checked = s.settings.speaks_first;
     $('voice').disabled = $('pace').disabled = s.mode !== 'voice';
     drawMics(s);
+    drawAudio(s);
+  }
+
+  // Hearing: this machine's mic and speaker, or a browser's (voice-link.js).
+  function drawAudio(s) {
+    const a = s.audio;
+    const select = $('audio');
+    if (document.activeElement !== select) select.value = a.source;
+    select.disabled = s.mode !== 'voice';
+    $('mic-field').hidden = a.source === 'browser';
+    $('audio-note').textContent = s.mode !== 'voice'
+      ? 'Typed mode neither listens nor speaks aloud.'
+      : a.source === 'native'
+        ? ''
+        : a.browser_connected
+          ? 'A browser is connected as her mic and speaker.'
+          : 'No browser is connected yet: press Connect below on the page you use.';
   }
 
   // The microphone: automatic, the system default, or one by name. A chosen
@@ -310,4 +327,8 @@
     e.target.blur();
   };
   $('mic-look').onclick = refresh;
+  $('audio').onchange = (e) => {
+    send({ cmd: 'set_audio', source: e.target.value });
+    e.target.blur();
+  };
 })();

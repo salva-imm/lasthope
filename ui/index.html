@@ -210,6 +210,14 @@
       <input id="pace" type="range" min="70" max="130" step="5" value="100">
     </div>
     <div class="field">
+      <label for="audio">Hearing</label>
+      <select id="audio">
+        <option value="native">This machine’s mic and speaker</option>
+        <option value="browser">A browser’s mic and speaker</option>
+      </select>
+      <span class="small muted" id="audio-note" aria-live="polite"></span>
+    </div>
+    <div class="field" id="mic-field">
       <label for="mic">Microphone</label>
       <select id="mic"></select>
       <div class="row-between">
@@ -232,5 +240,6 @@
 </div>
 <script src="common.js"></script>
 <script src="chamber.js"></script>
+<script src="voice-link.js"></script>
 </body>
 </html>

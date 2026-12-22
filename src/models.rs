@@ -27,7 +27,6 @@ const SANO: &str = "https://github.com/Ampixa/sanoTTS/releases/download";
 enum Pack {
     File,
     TarBz2,
-    #[cfg_attr(not(feature = "sano"), allow(dead_code))]
     TarGz,
 }
 
@@ -47,6 +46,9 @@ pub struct Model {
     strip_top: bool,
     /// Files in the archive that are not used and not unpacked.
     skip: &'static [&'static str],
+    /// When not empty: only these files (paths inside the archive, after the
+    /// top folder) are unpacked, straight into `dest`.
+    keep: &'static [&'static str],
 }
 
 impl Model {
@@ -95,6 +97,7 @@ fn vad(cfg: &Config) -> Model {
         marker: "",
         strip_top: false,
         skip: &[],
+        keep: &[],
     }
 }
 
@@ -111,6 +114,7 @@ fn ears(cfg: &Config, engine: AsrEngine) -> Model {
             strip_top: true,
             // only the int8 models are used; the full-precision copies are ~900 MB
             skip: &["small.en-encoder.onnx", "small.en-decoder.onnx"],
+            keep: &[],
         },
         AsrEngine::Moonshine => Model {
             name: "Moonshine Tiny",
@@ -122,6 +126,7 @@ fn ears(cfg: &Config, engine: AsrEngine) -> Model {
             marker: "encoder_model.ort",
             strip_top: true,
             skip: &[],
+            keep: &[],
         },
     }
 }
@@ -138,6 +143,7 @@ fn voice(cfg: &Config, engine: TtsEngine) -> Vec<Model> {
             marker: "model.onnx",
             strip_top: true,
             skip: &[],
+            keep: &[],
         }],
         #[cfg(feature = "sano")]
         TtsEngine::Sano => vec![
@@ -151,6 +157,7 @@ fn voice(cfg: &Config, engine: TtsEngine) -> Vec<Model> {
                 marker: "front_q8.bin",
                 strip_top: false,
                 skip: &[],
+                keep: &[],
             },
             Model {
                 name: "sanoTTS Amy",
@@ -162,6 +169,7 @@ fn voice(cfg: &Config, engine: TtsEngine) -> Vec<Model> {
                 marker: "manifest.json",
                 strip_top: false,
                 skip: &[],
+                keep: &[],
             },
         ],
         // a build without sanoTTS refuses TTS_ENGINE=sano when it reads the config
@@ -188,15 +196,66 @@ fn models(cfg: &Config, set: Set) -> Vec<Model> {
     list
 }
 
+const NPM: &str = "https://registry.npmjs.org";
+
+/// What a browser needs to be her mic: Silero VAD for the web (vad-web) and
+/// the ONNX runtime it runs on. Served to the page from `models/web/`.
+fn browser(models_dir: &Path) -> Vec<Model> {
+    vec![
+        Model {
+            name: "browser VAD (vad-web)",
+            url: format!("{NPM}/@ricky0123/vad-web/-/vad-web-0.0.31.tgz"),
+            sha256: "d1a211cf1a2ed26297da52cc08de79e75d79838a274bfc6de546feb1f828c940",
+            pack: Pack::TarGz,
+            mb: 5,
+            dest: models_dir.join("web/vad"),
+            marker: "bundle.min.js",
+            strip_top: true,
+            skip: &[],
+            keep: &["dist/bundle.min.js", "dist/vad.worklet.bundle.min.js", "dist/silero_vad_v5.onnx"],
+        },
+        Model {
+            name: "browser ONNX runtime",
+            url: format!("{NPM}/onnxruntime-web/-/onnxruntime-web-1.31.1.tgz"),
+            sha256: "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c",
+            pack: Pack::TarGz,
+            mb: 33,
+            dest: models_dir.join("web/ort"),
+            marker: "ort.wasm.min.js",
+            strip_top: true,
+            skip: &[],
+            keep: &["dist/ort.wasm.min.js", "dist/ort-wasm-simd-threaded.wasm", "dist/ort-wasm-simd-threaded.mjs"],
+        },
+    ]
+}
+
+/// A file the browser asks for under `/vad/`, once it is on disk.
+pub fn browser_file(models_dir: &Path, name: &str) -> Option<PathBuf> {
+    let known = browser(models_dir)
+        .into_iter()
+        .find(|m| m.keep.iter().any(|k| k.rsplit('/').next() == Some(name)))?;
+    Some(known.dest.join(name)).filter(|p| p.is_file())
+}
+
+/// Fetch the browser's VAD files if they are missing (the first time a
+/// browser becomes her mic).
+pub async fn ensure_browser(models_dir: &Path) -> Result<usize> {
+    fetch_missing(browser(models_dir)).await
+}
+
 /// Download whichever of `set` is missing. Returns how many were fetched.
 pub async fn ensure(cfg: &Config, set: Set) -> Result<usize> {
-    let missing: Vec<Model> = models(cfg, set).into_iter().filter(|m| !m.present()).collect();
+    fetch_missing(models(cfg, set)).await
+}
+
+async fn fetch_missing(list: Vec<Model>) -> Result<usize> {
+    let missing: Vec<Model> = list.into_iter().filter(|m| !m.present()).collect();
     if missing.is_empty() {
         return Ok(0);
     }
     let total: u32 = missing.iter().map(|m| m.mb).sum();
     let names: Vec<&str> = missing.iter().map(|m| m.name).collect();
-    eprintln!("first run: downloading {} (~{total} MB)", names.join(", "));
+    eprintln!("downloading {} (~{total} MB)", names.join(", "));
     let client = reqwest::Client::builder()
         .user_agent("lasthope")
         .connect_timeout(Duration::from_secs(30))
@@ -252,8 +311,8 @@ async fn fetch(client: &reqwest::Client, m: &Model) -> Result<()> {
     if staging.exists() {
         fs::remove_dir_all(&staging)?; // left by an earlier, interrupted run
     }
-    let (archive, stage, pack, strip, skip) = (part.clone(), staging.clone(), m.pack, m.strip_top, m.skip);
-    tokio::task::spawn_blocking(move || unpack(&archive, &stage, pack, strip, skip)).await??;
+    let (archive, stage, pack, strip, skip, keep) = (part.clone(), staging.clone(), m.pack, m.strip_top, m.skip, m.keep);
+    tokio::task::spawn_blocking(move || unpack(&archive, &stage, pack, strip, skip, keep)).await??;
     ensure!(staging.join(m.marker).is_file(), "the archive has no {}", m.marker);
     fs::rename(&staging, &m.dest)?;
     fs::remove_file(&part)?;
@@ -303,7 +362,7 @@ fn inner_path(path: &Path, strip_top: bool) -> Option<PathBuf> {
     (!parts.is_empty()).then(|| parts.iter().collect())
 }
 
-fn unpack(archive: &Path, staging: &Path, pack: Pack, strip_top: bool, skip: &[&str]) -> Result<()> {
+fn unpack(archive: &Path, staging: &Path, pack: Pack, strip_top: bool, skip: &[&str], keep: &[&str]) -> Result<()> {
     let file = BufReader::new(fs::File::open(archive)?);
     let reader: Box<dyn Read> = match pack {
         Pack::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
@@ -318,7 +377,13 @@ fn unpack(archive: &Path, staging: &Path, pack: Pack, strip_top: bool, skip: &[&
         if rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| skip.contains(&n)) {
             continue;
         }
-        let out = staging.join(&rel);
+        let out = if keep.is_empty() {
+            staging.join(&rel)
+        } else if keep.iter().any(|k| Path::new(k) == rel) {
+            staging.join(rel.file_name().unwrap_or_default())
+        } else {
+            continue;
+        };
         match entry.header().entry_type() {
             tar::EntryType::Directory => fs::create_dir_all(&out)?,
             tar::EntryType::Regular | tar::EntryType::Continuous => {
@@ -367,10 +432,15 @@ mod tests {
             b.into_inner().unwrap().finish().unwrap();
         }
         let out = dir.join("out");
-        unpack(&archive, &out, Pack::TarGz, true, &["big.onnx"]).unwrap();
+        unpack(&archive, &out, Pack::TarGz, true, &["big.onnx"], &[]).unwrap();
         assert_eq!(fs::read_to_string(out.join("keep.txt")).unwrap(), "yes");
         assert_eq!(fs::read_to_string(out.join("sub/x.txt")).unwrap(), "deep");
         assert!(!out.join("big.onnx").exists());
+        // only what is kept, flattened
+        let only = dir.join("only");
+        unpack(&archive, &only, Pack::TarGz, true, &[], &["sub/x.txt"]).unwrap();
+        assert_eq!(fs::read_to_string(only.join("x.txt")).unwrap(), "deep");
+        assert!(!only.join("keep.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

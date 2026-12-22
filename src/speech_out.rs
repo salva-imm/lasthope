@@ -24,6 +24,7 @@ use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 use tokio::sync::oneshot;
 
 use crate::config::{Config, TtsEngine};
+use crate::route::{Route, ToBrowser};
 #[cfg(feature = "sano")]
 use crate::sano_amy::Amy;
 #[cfg(feature = "sano")]
@@ -146,8 +147,9 @@ pub struct Voice {
 }
 
 impl Voice {
-    /// Load the engine and the phonemizer on a dedicated thread.
-    pub fn spawn(cfg: &Config) -> Result<Self> {
+    /// Load the engine and the phonemizer on a dedicated thread. She speaks
+    /// through this machine's speaker, or the browser `route` names.
+    pub fn spawn(cfg: &Config, route: Route) -> Result<Self> {
         set_engine(cfg.tts_engine);
         let dir = match cfg.tts_engine {
             TtsEngine::Kokoro => cfg.kokoro_dir.clone(),
@@ -173,7 +175,12 @@ impl Voice {
             for job in rx {
                 match job {
                     Job::Speak { text, cancel, done } => {
-                        let _ = done.send(engine.speak(&text, &cancel));
+                        let spoken = if route.is_browser() {
+                            engine.speak_in_browser(&text, &cancel, &route)
+                        } else {
+                            engine.speak(&text, &cancel)
+                        };
+                        let _ = done.send(spoken);
                     }
                     Job::Save { text, path, done } => {
                         let _ = done.send(engine.save_wav(&text, &path));
@@ -342,6 +349,38 @@ impl Engine {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    }
+
+    /// Send each sentence to the browser as it is made; it plays them in
+    /// order and says when each has finished, so the mic stays closed until
+    /// her last word has actually been heard.
+    fn speak_in_browser(&self, text: &str, cancel: &AtomicBool, route: &Route) -> Result<()> {
+        if !route.has_client() {
+            eprintln!("  (no browser is connected to speak through: open the chamber and press Connect)");
+            return Ok(());
+        }
+        let mut last = None;
+        let mut total = 0.0f32;
+        for sentence in split_sentences(&for_speech(text)) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some((samples, rate)) = self.synth(&sentence)? {
+                total += samples.len() as f32 / rate as f32;
+                match route.play(samples, rate) {
+                    Some(id) => last = Some(id),
+                    None => break, // the browser left
+                }
+            }
+        }
+        if let Some(id) = last {
+            // the browser may lag behind, but never by more than a few seconds
+            let limit = Duration::from_secs_f32(total + 5.0);
+            if !route.wait_played(id, cancel, limit) {
+                route.send(ToBrowser::Stop);
+            }
         }
         Ok(())
     }

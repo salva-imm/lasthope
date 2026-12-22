@@ -70,6 +70,21 @@ the starting choice when none was saved. A chosen mic that is unplugged stays ch
 she listens through the automatic choice until it returns. `lasthope --mics` lists the
 mics with `MIC_DEVICE` only (it does not read the saved choice).
 
+**Hearing through a browser:** she can use a browser's mic and speaker instead of this
+machine's (*Her nature → Hearing* in the Chamber; kept across restarts). Press **Connect**
+on the page (once per page: browsers only allow sound and the mic after a click). The page
+then runs its own VAD (Silero, in onnxruntime-web; lasthope fetches those files, ~40 MB,
+from npm the first time and checks them like the models), sends each stretch of speech to
+lasthope, and plays her replies. Turns still end, wait and trail off as they do with the
+native mic, and the browser's mic is closed while she thinks or speaks. The last browser
+to connect is the one she uses. When this machine has no mic at all, she starts in
+browser mode by herself and prints the link to open.
+
+Browsers open the mic only on a secure page: `http://localhost` counts, but
+`http://<the-pi's-address>` from another device does not. From another device, reach it
+over HTTPS (a tunnel such as Cloudflare Tunnel, or Tailscale) or, in Chrome, add the
+address under `chrome://flags/#unsafely-treat-insecure-origin-as-secure`.
+
 ### Code layout
 
 ```
@@ -79,6 +94,7 @@ src/
   core_loop.rs   the state machine: Inputs and Commands in, Events out
   audio_in.rs    mic -> VAD -> Whisper or Moonshine (and the mic gate)
   corrections.rs corrections.txt: misheard => meant, applied to every transcript
+  route.rs       where she hears and speaks: this machine, or a connected browser
   models.rs      which model files each engine needs; downloads and checks missing ones
   speech_out.rs  text -> phonemes -> Kokoro or sanoTTS -> speaker, sentence chunking
   sano_heart.rs  sanoTTS Heart nano in Rust: phonemes -> durations -> mel -> harmonic-plus-noise synth
@@ -108,7 +124,11 @@ sends `Command`s and watches `Event`s:
   `set_mission`, `forget_fact`, `timer_start` (optional `minutes`), `timer_pause`, `timer_reset`,
   `log_vigil` (`minutes`, optional `yesterday`), `set_voice` (`voice`, `pace`), `set_speaks_first`,
   `read_aloud` (`session`), `burn_session` (`session`), `read` (`from`: `next`, `oath`,
-  `random`), `read_page` (`book`, `page`), `leave_page`, `set_book` (`book`), `reindex`
+  `random`), `read_page` (`book`, `page`), `leave_page`, `set_book` (`book`), `reindex`,
+  `skip_question` (optional `all`), `drop_question` / `restore_question` (`id`), `set_mic`
+  (optional `mic`), `set_audio` (`source`: `native` or `browser`)
+- A browser that is her mic and speaker uses its own socket, `/audio` (see `web.rs`), and
+  loads the browser VAD from `/vad/`.
 - Events: `session_started`, `state_changed`, `user_spoke`, `she_spoke`, `timer_tick`,
   `memory_changed`, `notice`, `error`, `session_ended`, `reading_changed`, `shelf_changed`,
   `goodbye`
@@ -118,7 +138,7 @@ sends `Command`s and watches `Event`s:
 1. **The program**: either download a build from the
    [releases](https://github.com/salva-imm/lasthope/releases) (Linux x64, Raspberry Pi,
    macOS Apple silicon and Intel, Windows x64) and unpack it, or build from source with
-   **Rust** 1.87 or newer (`cargo build --release`). Run it from its own folder: it finds
+   **Rust** 1.88 or newer (`cargo build --release`). Run it from its own folder: it finds
    `ui/`, `persona.md` and its models there.
 2. **Speech models** are downloaded on first run: whatever the configured engines need and
    is missing, from the authors' release pages, checked against pinned SHA-256 sums. Whisper
@@ -348,27 +368,40 @@ Ctrl-C closes the session (summary included); a second Ctrl-C quits at once.
 
 ## Raspberry Pi
 
-The `aarch64-unknown-linux-gnu` release runs on a Raspberry Pi 4 or 5 with the 64-bit
-Raspberry Pi OS (Bookworm or newer; the 32-bit OS is not supported). Use the light ears, and
-a USB mic and speaker or headset:
+lasthope runs on a Raspberry Pi 3, 4 or 5 with the 64-bit Raspberry Pi OS (Bookworm or
+newer; the 32-bit OS is not supported). Use the light engines: Moonshine for the ears and
+sanoTTS for the voice. Whisper and Kokoro need more memory and speed than a Pi 3's 1 GB.
+
+sanoTTS is GPL-3.0, so it is not in the releases; build the Pi binary with it yourself, on
+your Mac (or any machine with Docker):
 
 ```bash
-tar xzf lasthope-*-aarch64-unknown-linux-gnu.tar.gz && cd lasthope-*/
-cp .env.example .env        # fill in the LLM settings and set ASR_ENGINE=moonshine
-./lasthope --mics           # check she sees the USB mic
-./lasthope                  # first run downloads the models
+scripts/build-pi.sh                       # -> dist/lasthope-pi-sano.tar.gz
+scp dist/lasthope-pi-sano.tar.gz pi@raspberrypi.local:
 ```
 
-To reach the web UI from another machine, set `UI_BIND=0.0.0.0` (it then asks for a key).
-Kokoro is slower on a Pi than on a laptop; the sanoTTS voices are far lighter, but they are
-GPL-3.0 and not in the release builds: build on the Pi with `--features sano` to use them
-yourself.
+On the Pi:
+
+```bash
+tar xzf lasthope-pi-sano.tar.gz && cd lasthope-pi-sano
+cp .env.example .env    # the LLM settings, plus ASR_ENGINE=moonshine, TTS_ENGINE=sano, UI_BIND=0.0.0.0
+./lasthope              # first run downloads ~35 MB of models
+```
+
+Without a mic on the Pi she starts in browser mode and prints the link: open it on your
+laptop or phone, press Connect, and that browser becomes her mic and speaker (see *Hearing
+through a browser* for the HTTPS a browser on another device needs). With a USB mic and a
+speaker on the Pi, she uses those instead. Measured in an arm64 container: Moonshine
+peaks at ~160 MB and Heart nano at ~110 MB, so a Pi 3 has room to spare.
+
+The plain `aarch64-unknown-linux-gnu` release also runs on a Pi, with Kokoro as its voice
+(better suited to a Pi 5).
 
 ## Builds
 
 GitHub Actions builds and tests every push on Linux (x64 and arm64), macOS and Windows
 (`.github/workflows/ci.yml`). Pushing a tag such as `v0.2.0` builds the release archives
-for all five targets and publishes them with their SHA-256 sums
+for all five targets (both Macs on one runner) and publishes them with their SHA-256 sums
 (`.github/workflows/release.yml`). Release builds never include the sanoTTS feature. The
 macOS builds are not signed: after unpacking, run
 `xattr -d com.apple.quarantine lasthope` once, or macOS refuses to open it.

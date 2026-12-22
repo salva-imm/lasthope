@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::audio_in::{self, Gate, MicChoice};
+use crate::route::{self, Route, Source};
 use crate::grimoire::{self, Page, Pick, ReadCmd, Skip, reading_command, skip_command};
 use crate::llm::{self, ChatMessage, LlmClient, Sampling, Trouble};
 use crate::memory::{Memory, Speaker, VigilSource};
@@ -126,6 +127,8 @@ pub enum Command {
     Reindex,
     /// The mic she listens through: None chooses automatically, "default" is
     /// the system default, other text the first mic whose name contains it.
+    /// Hear and speak through this machine (`native`) or a browser (`browser`).
+    SetAudio { source: Source },
     SetMic {
         #[serde(default)]
         mic: Option<String>,
@@ -213,6 +216,12 @@ impl CoreHandle {
 
     pub fn command(&self, cmd: Command) {
         self.send(Input::Command(cmd));
+    }
+
+    /// Tell every page something (a browser came or left as her mic).
+    pub fn announce(&self, text: impl Into<String>) {
+        let _ = self.events.send(Event::Notice { text: text.into() });
+        let _ = self.events.send(Event::MemoryChanged);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -453,6 +462,8 @@ pub struct Core {
     books_dir: PathBuf,
     indexing: Arc<AtomicBool>,
     mics: MicChoice,
+    /// This machine's mic and speaker, or a browser's.
+    route: Route,
     /// Typed mode: no mic is open (a chosen one is kept for voice mode).
     text_mode: bool,
     quiz: Option<Quiz>,
@@ -480,6 +491,7 @@ impl Core {
         inputs: mpsc::UnboundedReceiver<Input>,
         books_dir: PathBuf,
         mics: MicChoice,
+        route: Route,
         text_mode: bool,
     ) -> Self {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -515,6 +527,7 @@ impl Core {
             books_dir,
             indexing: Arc::new(AtomicBool::new(false)),
             mics,
+            route,
             text_mode,
             quiz: None,
             call: None,
@@ -971,8 +984,23 @@ impl Core {
             Command::SetBook { book } => self.set_book(book).await,
             Command::Reindex => self.reindex(),
             Command::SetMic { mic } => self.set_mic(mic).await,
+            Command::SetAudio { source } => self.set_audio(source).await,
         }
         Flow::Continue
+    }
+
+    /// Switch between this machine's mic and speaker and a browser's.
+    async fn set_audio(&mut self, source: Source) {
+        if let Err(e) = self.memory.set_setting(route::SETTING, source.as_str()).await {
+            self.error("saving where she listens", e);
+        }
+        self.route.set(source);
+        self.notice(match source {
+            Source::Native => "she listens and speaks through this machine".to_string(),
+            Source::Browser if self.route.has_client() => "she listens and speaks through your browser".to_string(),
+            Source::Browser => "she listens and speaks through a browser: press Connect on the page you use".to_string(),
+        });
+        self.emit(Event::MemoryChanged);
     }
 
     /// Choose the mic; the mic thread reopens on it at once if it is listening.

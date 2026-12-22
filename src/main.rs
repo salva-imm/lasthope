@@ -13,6 +13,7 @@ mod memory;
 mod models;
 mod persona;
 mod rite;
+mod route;
 #[cfg(feature = "sano")]
 mod sano_amy;
 #[cfg(feature = "sano")]
@@ -113,15 +114,35 @@ async fn main() -> Result<()> {
     });
     let pacer = core_loop::Pacer::default();
 
+    // where she hears and speaks: this machine, or a browser (the Chamber
+    // switches it); with no mic here at all, a browser stands in
+    let chosen = memory.setting(route::SETTING).await?.as_deref().and_then(route::Source::parse);
+    let mut no_mic_here = false;
+    let source = match chosen.unwrap_or(route::Source::Native) {
+        route::Source::Native if !text_mode => {
+            let choice = mics.get();
+            let found = tokio::task::spawn_blocking(move || audio_in::mics(choice.as_deref())).await?;
+            no_mic_here = found.map_or(true, |m| m.inputs.is_empty());
+            if no_mic_here { route::Source::Browser } else { route::Source::Native }
+        }
+        other => other,
+    };
+    anyhow::ensure!(
+        text_mode || source == route::Source::Native || want_ui,
+        "{} she hears through a browser, which needs the web UI: drop --no-ui",
+        if no_mic_here { "There is no microphone on this machine, so" } else { "In the Chamber you chose that" }
+    );
+    let route = route::Route::new(if text_mode { route::Source::Native } else { source });
+
     let mouth: Arc<dyn Mouth> = if text_mode {
         Arc::new(text_io::TextMouth)
     } else {
         let t = Instant::now();
         models::ensure(&cfg, models::Set::Configured).await?;
         eprintln!("loading voice and ears…");
-        let voice = Voice::spawn(&cfg)?;
+        let voice = Voice::spawn(&cfg, route.clone())?;
         let h = handle.clone();
-        audio_in::spawn(&cfg, gate.clone(), mics.clone(), move |text, trailed| {
+        audio_in::spawn(&cfg, gate.clone(), mics.clone(), route.clone(), move |text, trailed| {
             h.send(if trailed { Input::Trailed(text) } else { Input::Heard(text) })
         })?;
         eprintln!("models loaded in {:.1}s", t.elapsed().as_secs_f32());
@@ -164,10 +185,14 @@ async fn main() -> Result<()> {
     let ui_up = want_ui && {
         let mode = if text_mode { "text" } else { "voice" };
         let books = cfg.books_dir.clone();
-        match web::start(cfg.ui_bind, cfg.ui_port, cfg.ui_dir.clone(), handle.clone(), memory.clone(), mode, books, mics.clone()).await {
+        let audio = web::Audio { route: route.clone(), gate: gate.clone(), models_dir: cfg.models_dir.clone() };
+        match web::start(cfg.ui_bind, cfg.ui_port, cfg.ui_dir.clone(), handle.clone(), memory.clone(), mode, books, mics.clone(), audio).await {
             Ok(links) => {
-                for link in links {
+                for link in &links {
                     eprintln!("chamber: {link}");
+                }
+                if !text_mode && route.is_browser() {
+                    eprintln!("{}", browser_banner(no_mic_here, &links, cfg.ui_bind.is_loopback()));
                 }
                 true
             }
@@ -178,11 +203,30 @@ async fn main() -> Result<()> {
         }
     };
 
-    Core::new(llm, persona, memory, mouth, gate, pacer, handle, inputs, cfg.books_dir.clone(), mics, text_mode)
+    Core::new(llm, persona, memory, mouth, gate, pacer, handle, inputs, cfg.books_dir.clone(), mics, route, text_mode)
         .run(ui_up)
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(1), printer).await;
     Ok(())
+}
+
+/// How to reach her when a browser is her mic and speaker.
+fn browser_banner(no_mic_here: bool, links: &[String], loopback: bool) -> String {
+    let why = if no_mic_here {
+        "no microphone on this machine: she hears and speaks through a browser"
+    } else {
+        "she hears and speaks through a browser (chosen in the Chamber)"
+    };
+    // the link for other devices when there is one, else this machine's
+    let link = links.last().map(|l| l.split("  ").next().unwrap_or(l)).unwrap_or("");
+    let mut out = format!("\n  ╭─ {why}\n  │  open   {link}\n  │  then   press Connect and allow the microphone\n");
+    if loopback {
+        out.push_str("  │  from another device: set UI_BIND=0.0.0.0 in .env and restart\n");
+    } else {
+        out.push_str("  │  another device's browser opens its mic only over HTTPS (see the readme)\n");
+    }
+    out.push_str("  ╰─ the Chamber switches back to this machine's mic under Her nature");
+    out
 }
 
 /// `--hear FILE…`: what the ears make of recordings, and how fast.

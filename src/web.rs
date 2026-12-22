@@ -25,9 +25,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::audio_in::{Chunk, Gate, MicChoice};
 use crate::core_loop::{Command, CoreHandle, Input};
 use crate::memory::Memory;
-use crate::audio_in::MicChoice;
+use crate::route::{Route, ToBrowser};
 
 const COOKIE: &str = "lasthope_key";
 /// Longest line accepted from the "speak in writing" field.
@@ -45,6 +46,17 @@ struct App {
     /// The grimoire's PDFs.
     books_dir: PathBuf,
     mics: MicChoice,
+    audio: Audio,
+}
+
+/// What a browser needs to be her mic and speaker.
+#[derive(Clone)]
+pub struct Audio {
+    pub route: Route,
+    /// Open while she listens: the browser's mic follows it.
+    pub gate: Gate,
+    /// Where the browser's VAD files are kept (`web/`).
+    pub models_dir: PathBuf,
 }
 
 /// Start the server in the background. Returns the links to print.
@@ -58,6 +70,7 @@ pub async fn start(
     mode: &'static str,
     books_dir: PathBuf,
     mics: MicChoice,
+    audio: Audio,
 ) -> Result<Vec<String>> {
     anyhow::ensure!(dir.join("index.html").exists(), "no web UI files in {}", dir.display());
     let key = if bind.is_loopback() { None } else { Some(ui_key(&memory).await?) };
@@ -71,7 +84,7 @@ pub async fn start(
         links.push(format!("http://{ip}:{port}/?key={key}  (other devices on your network)"));
     }
 
-    let app = App { handle, memory, dir, key, mode, books_dir, mics };
+    let app = App { handle, memory, dir, key, mode, books_dir, mics, audio };
     let router = Router::new()
         .route("/api/chamber", get(chamber))
         .route("/api/sessions", get(sessions))
@@ -80,6 +93,8 @@ pub async fn start(
         .route("/api/grimoire", get(grimoire))
         .route("/api/books/{id}/file", get(book_file))
         .route("/ws", get(socket))
+        .route("/audio", get(audio_socket))
+        .route("/vad/{file}", get(vad_file))
         .fallback(get(file))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
@@ -298,6 +313,10 @@ async fn chamber(State(app): State<App>) -> Result<Json<Value>, Failure> {
         },
         "mics": mics,
         "voices": list.voices.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "audio": {
+            "source": app.audio.route.source().as_str(),
+            "browser_connected": app.audio.route.has_client(),
+        },
         "engines": {
             "ears": crate::audio_in::engine_name(),
             "voice": list.engine,
@@ -408,6 +427,141 @@ async fn client(mut socket: WebSocket, app: App) {
     }
 }
 
+// --- a browser as her mic and speaker ---------------------------------------
+
+/// The browser's VAD files (vad-web, onnxruntime-web), fetched the first time
+/// a browser asks for them.
+async fn vad_file(State(app): State<App>, UrlPath(name): UrlPath<String>) -> Response {
+    static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let dir = &app.audio.models_dir;
+    if crate::models::browser_file(dir, &name).is_none() {
+        let _one_at_a_time = FETCHING.lock().await;
+        if let Err(e) = crate::models::ensure_browser(dir).await {
+            eprintln!("  ! the browser's VAD: {e:#}");
+            return (StatusCode::SERVICE_UNAVAILABLE, format!("could not fetch the browser's VAD: {e:#}")).into_response();
+        }
+    }
+    let Some(full) = crate::models::browser_file(dir, &name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, content_type(&full)), (header::CACHE_CONTROL, "max-age=86400")],
+            Body::from(bytes),
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn audio_socket(ws: WebSocketUpgrade, State(app): State<App>) -> Response {
+    ws.max_message_size(16 << 20).on_upgrade(move |socket| audio_client(socket, app))
+}
+
+/// A browser offering itself as her mic and speaker (the last one to connect
+/// is used). In: `{"t":"start"}` when it starts listening (its timeline is
+/// then 0), `{"t":"tick","now":…,"speaking":…}` ten times a second, binary
+/// speech segments (f64 start, then f32 samples at 16 kHz, little-endian) and
+/// `{"t":"played","id":…}`. Out: binary audio (u32 id, u32 rate, f32
+/// samples), `{"t":"listen","on":…}`, `{"t":"stop"}`, `{"t":"replaced"}`.
+async fn audio_client(mut socket: WebSocket, app: App) {
+    let route = app.audio.route.clone();
+    let (tx, mut out) = tokio::sync::mpsc::unbounded_channel();
+    let id = route.attach(tx);
+    app.handle.announce("a browser is connected as her mic and speaker");
+    let mut listening = None;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Binary(bytes))) => {
+                    if listening == Some(true) {
+                        match segment(&bytes) {
+                            Some((start, samples)) => route.hear(Chunk::Segment { start, samples }),
+                            None => eprintln!("  ! the browser sent audio in a form not understood"),
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    match v["t"].as_str() {
+                        Some("start") => route.hear(Chunk::Closed), // a fresh timeline
+                        Some("tick") if listening == Some(true) => {
+                            if let Some(now) = v["now"].as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+                                route.hear(Chunk::Tick { now: now as i64, speaking: v["speaking"] == true });
+                            }
+                        }
+                        Some("played") => {
+                            if let Some(n) = v["id"].as_u64() {
+                                route.played(n as u32);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            msg = out.recv() => {
+                let Some(msg) = msg else { break };
+                let replaced = matches!(msg, ToBrowser::Replaced);
+                let frame = match msg {
+                    ToBrowser::Audio { id, rate, samples } => {
+                        let mut b = Vec::with_capacity(8 + samples.len() * 4);
+                        b.extend_from_slice(&id.to_le_bytes());
+                        b.extend_from_slice(&rate.to_le_bytes());
+                        for s in samples {
+                            b.extend_from_slice(&s.to_le_bytes());
+                        }
+                        Message::Binary(b.into())
+                    }
+                    ToBrowser::Stop => Message::Text(r#"{"t":"stop"}"#.into()),
+                    ToBrowser::Listen(on) => {
+                        listening = Some(on);
+                        Message::Text(json!({ "t": "listen", "on": on }).to_string().into())
+                    }
+                    ToBrowser::Replaced => Message::Text(r#"{"t":"replaced"}"#.into()),
+                };
+                if socket.send(frame).await.is_err() || replaced {
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                // the browser's mic follows the gate, like this machine's would
+                let want = route.is_browser() && app.audio.gate.is_open() && route.is_current(id);
+                if listening != Some(want) {
+                    listening = Some(want);
+                    if !want {
+                        route.hear(Chunk::Closed);
+                    }
+                    let msg = json!({ "t": "listen", "on": want }).to_string();
+                    if socket.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let was_current = route.is_current(id);
+    route.detach(id);
+    if was_current {
+        app.handle.announce("the browser that was her mic and speaker has gone");
+    }
+}
+
+/// A speech segment from the browser: f64 start, then f32 samples.
+fn segment(bytes: &[u8]) -> Option<(i64, Vec<f32>)> {
+    if bytes.len() < 8 || !(bytes.len() - 8).is_multiple_of(4) {
+        return None;
+    }
+    let start = f64::from_le_bytes(bytes[..8].try_into().ok()?);
+    if !start.is_finite() || start < 0.0 {
+        return None;
+    }
+    let samples = bytes[8..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    Some((start as i64, samples))
+}
+
 fn from_client(app: &App, text: &str) {
     let Ok(value) = serde_json::from_str::<Value>(text) else { return };
     if value["cmd"] == "say" {
@@ -437,6 +591,18 @@ mod tests {
         assert_eq!(safe_join(dir, ".env"), None);
         assert_eq!(safe_join(dir, "/etc/passwd"), None);
         assert_eq!(safe_join(dir, ""), None);
+    }
+
+    #[test]
+    fn browser_segments_are_parsed() {
+        let mut b = 1600.0f64.to_le_bytes().to_vec();
+        for s in [0.5f32, -0.25] {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(segment(&b), Some((1600, vec![0.5, -0.25])));
+        assert_eq!(segment(&b[..9]), None); // a broken sample
+        assert_eq!(segment(&(-1.0f64).to_le_bytes()), None);
+        assert_eq!(segment(&[0; 4]), None);
     }
 
     #[test]
