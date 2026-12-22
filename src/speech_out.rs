@@ -360,7 +360,7 @@ impl Engine {
         // nobody to hear her yet: hold her words until a browser connects
         // (or she is cut off), so a greeting is not spoken into the void
         if !route.has_client() {
-            eprintln!("  (waiting for a browser to speak through: open the chamber and press Connect)");
+            eprintln!("  (waiting for a browser to speak through: open the chamber in a browser)");
             while !route.has_client() {
                 if cancel.load(Ordering::Relaxed) || !route.is_browser() {
                     return Ok(());

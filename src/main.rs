@@ -222,7 +222,7 @@ fn browser_banner(no_mic_here: bool, links: &[String], loopback: bool, tls: bool
     };
     // the link for other devices when there is one, else this machine's
     let link = links.iter().rfind(|l| l.contains("://")).map(|l| l.split("  ").next().unwrap_or(l)).unwrap_or("");
-    let mut out = format!("\n  ╭─ {why}\n  │  open   {link}\n  │  then   press Connect and allow the microphone\n");
+    let mut out = format!("\n  ╭─ {why}\n  │  open   {link}\n  │  then   allow the microphone (and click the page once so she may speak)\n");
     if loopback {
         out.push_str("  │  from another device: set UI_BIND=0.0.0.0 in .env and restart\n");
     } else if tls {

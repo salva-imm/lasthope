@@ -998,7 +998,7 @@ impl Core {
         self.notice(match source {
             Source::Native => "she listens and speaks through this machine".to_string(),
             Source::Browser if self.route.has_client() => "she listens and speaks through your browser".to_string(),
-            Source::Browser => "she listens and speaks through a browser: press Connect on the page you use".to_string(),
+            Source::Browser => "she listens and speaks through a browser: open the chamber in it".to_string(),
         });
         self.emit(Event::MemoryChanged);
     }

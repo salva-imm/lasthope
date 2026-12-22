@@ -71,9 +71,12 @@ she listens through the automatic choice until it returns. `lasthope --mics` lis
 mics with `MIC_DEVICE` only (it does not read the saved choice).
 
 **Hearing through a browser:** she can use a browser's mic and speaker instead of this
-machine's (*Her nature → Hearing* in the Chamber; kept across restarts). Press **Connect**
-on the page (once per page: browsers only allow sound and the mic after a click). The page
-then runs its own VAD (Silero, in onnxruntime-web; lasthope fetches those files, ~40 MB,
+machine's (*Her nature → Hearing* in the Chamber; kept across restarts). Every page of the
+chamber then connects by itself; the corner shows whether she listens, hears you or
+speaks, and *Deafen* closes the browser's mic as it does this machine's. Browsers play
+sound only after a page has been clicked or typed into once, so until then the corner
+asks for a click and she holds her words. With several tabs open, the one you look at is
+her mic. The page runs its own VAD (Silero, in onnxruntime-web; lasthope fetches those files, ~40 MB,
 from npm the first time and checks them like the models), sends each stretch of speech to
 lasthope, and plays her replies. Turns still end, wait and trail off as they do with the
 native mic, and the browser's mic is closed while she thinks or speaks. The last browser
@@ -400,7 +403,7 @@ cp .env.example .env    # the LLM settings, plus ASR_ENGINE=moonshine, TTS_ENGIN
 ```
 
 Without a mic on the Pi she starts in browser mode and prints the link: open it on your
-laptop or phone, press Connect, and that browser becomes her mic and speaker (the browser
+laptop or phone, allow the microphone, and that browser becomes her mic and speaker (the browser
 warns once about the self-signed certificate: see *HTTPS*). With a USB mic and a
 speaker on the Pi, she uses those instead. Measured in an arm64 container: Moonshine
 peaks at ~160 MB and Heart nano at ~110 MB, so a Pi 3 has room to spare.

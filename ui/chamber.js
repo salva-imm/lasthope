@@ -155,8 +155,8 @@
       : a.source === 'native'
         ? ''
         : a.browser_connected
-          ? 'A browser is connected as her mic and speaker.'
-          : 'No browser is connected yet: press Connect below on the page you use.';
+          ? 'A browser is her mic and speaker; Deafen closes its mic.'
+          : 'Waiting for a browser: open any page of the chamber in it.';
   }
 
   // The microphone: automatic, the system default, or one by name. A chosen

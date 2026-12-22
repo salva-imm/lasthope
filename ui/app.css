@@ -240,3 +240,6 @@ button:disabled { cursor: default; opacity: .45; }
 .voice-link .vl-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); flex: none; }
 .voice-link[data-state="listening"] .vl-dot { background: var(--gold); }
 .voice-link[data-state="hearing"] .vl-dot { background: var(--blood); }
+.voice-link[data-state="speaking"] .vl-dot { background: var(--bone); animation: vl-pulse 1.2s ease-in-out infinite; }
+@keyframes vl-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .voice-link .vl-dot { animation: none !important; } }
