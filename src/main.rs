@@ -22,6 +22,7 @@ mod speech_out;
 mod streak;
 mod text_io;
 mod timer;
+mod tls;
 mod web;
 
 use std::sync::Arc;
@@ -56,6 +57,7 @@ optional: LLM_TEMPERATURE (0.8), PERSONA_PATH (./persona.md), DB_PATH (./lasthop
           MIC_DEVICE (part of a mic name, or \"default\"; the starting choice), END_OF_TURN_MS (1200),
           KOKORO_DIR (./kokoro-multi-lang-v1_0), MODELS_DIR (./models),
           UI_BIND (127.0.0.1; 0.0.0.0 lets your phone in, with a key), UI_PORT (7700), UI_DIR (./ui),
+          UI_TLS (auto: https with a self-signed certificate when UI_BIND lets other devices in),
           BOOKS_DIR (./books: the grimoire's PDFs),
           ASR_ENGINE (whisper | moonshine), TTS_ENGINE (kokoro | sano),
           CORRECTIONS_PATH (./corrections.txt: \"misheard => meant\" per line)
@@ -186,13 +188,14 @@ async fn main() -> Result<()> {
         let mode = if text_mode { "text" } else { "voice" };
         let books = cfg.books_dir.clone();
         let audio = web::Audio { route: route.clone(), gate: gate.clone(), models_dir: cfg.models_dir.clone() };
-        match web::start(cfg.ui_bind, cfg.ui_port, cfg.ui_dir.clone(), handle.clone(), memory.clone(), mode, books, mics.clone(), audio).await {
+        let tls = cfg.ui_tls();
+        match web::start(cfg.ui_bind, cfg.ui_port, cfg.ui_dir.clone(), handle.clone(), memory.clone(), mode, books, mics.clone(), audio, tls).await {
             Ok(links) => {
                 for link in &links {
                     eprintln!("chamber: {link}");
                 }
                 if !text_mode && route.is_browser() {
-                    eprintln!("{}", browser_banner(no_mic_here, &links, cfg.ui_bind.is_loopback()));
+                    eprintln!("{}", browser_banner(no_mic_here, &links, cfg.ui_bind.is_loopback(), tls));
                 }
                 true
             }
@@ -211,19 +214,21 @@ async fn main() -> Result<()> {
 }
 
 /// How to reach her when a browser is her mic and speaker.
-fn browser_banner(no_mic_here: bool, links: &[String], loopback: bool) -> String {
+fn browser_banner(no_mic_here: bool, links: &[String], loopback: bool, tls: bool) -> String {
     let why = if no_mic_here {
         "no microphone on this machine: she hears and speaks through a browser"
     } else {
         "she hears and speaks through a browser (chosen in the Chamber)"
     };
     // the link for other devices when there is one, else this machine's
-    let link = links.last().map(|l| l.split("  ").next().unwrap_or(l)).unwrap_or("");
+    let link = links.iter().rfind(|l| l.contains("://")).map(|l| l.split("  ").next().unwrap_or(l)).unwrap_or("");
     let mut out = format!("\n  ╭─ {why}\n  │  open   {link}\n  │  then   press Connect and allow the microphone\n");
     if loopback {
         out.push_str("  │  from another device: set UI_BIND=0.0.0.0 in .env and restart\n");
+    } else if tls {
+        out.push_str("  │  the browser warns once about the self-signed certificate: continue\n");
     } else {
-        out.push_str("  │  another device's browser opens its mic only over HTTPS (see the readme)\n");
+        out.push_str("  │  UI_TLS=off: another device's browser will not open its mic over http\n");
     }
     out.push_str("  ╰─ the Chamber switches back to this machine's mic under Her nature");
     out

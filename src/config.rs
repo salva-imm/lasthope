@@ -61,6 +61,8 @@ pub struct Config {
     /// The web UI: address and port to listen on, and where its files are.
     pub ui_bind: std::net::IpAddr,
     pub ui_port: u16,
+    /// UI_TLS: on, off, or None (auto: see `ui_tls()`).
+    ui_tls: Option<bool>,
     pub ui_dir: PathBuf,
     /// The grimoire: a folder of PDFs.
     pub books_dir: PathBuf,
@@ -136,6 +138,12 @@ impl Config {
                 None => 7700,
                 Some(p) => p.parse().map_err(|_| anyhow::anyhow!("UI_PORT must be a port number, got {p:?}"))?,
             },
+            ui_tls: match get("UI_TLS").map(|v| v.to_lowercase()).as_deref() {
+                None | Some("auto") => None,
+                Some("on" | "1" | "true") => Some(true),
+                Some("off" | "0" | "false") => Some(false),
+                Some(v) => bail!("UI_TLS must be auto, on or off, got {v:?}"),
+            },
             ui_dir: get("UI_DIR").unwrap_or("./ui".into()).into(),
             books_dir: get("BOOKS_DIR").unwrap_or("./books".into()).into(),
             db_path: get("DB_PATH").unwrap_or("./lasthope.db".into()).into(),
@@ -149,6 +157,14 @@ impl Config {
                     .ok_or_else(|| anyhow::anyhow!("END_OF_TURN_MS must be 300 to 5000, got {ms:?}"))?,
             },
         })
+    }
+}
+
+impl Config {
+    /// Serve the UI over HTTPS (self-signed)? By default when other devices
+    /// can reach it, since their browsers open the mic only on a secure page.
+    pub fn ui_tls(&self) -> bool {
+        self.ui_tls.unwrap_or(!self.ui_bind.is_loopback())
     }
 }
 

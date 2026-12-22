@@ -30,6 +30,10 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # the grimoire: page text out of PDFs (pure Rust, on lopdf) and file hashes
 pdf-extract = "0.12.1"
 sha2 = "0.11.1"
+# HTTPS for the web UI when other devices reach it (a browser opens the mic
+# only on a secure page): a self-signed certificate, served with rustls on ring
+rcgen = "0.14.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 # first-run model downloads: unpacking .tar.bz2 / .tar.gz (pure Rust decoders)
 tar = "0.4.47"
 bzip2 = "0.6.1"

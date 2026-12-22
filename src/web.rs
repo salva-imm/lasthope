@@ -9,7 +9,7 @@
 //!   foreign `Origin` is refused, and so is a foreign `Host` on the loopback
 //!   address (DNS rebinding).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,6 +29,7 @@ use crate::audio_in::{Chunk, Gate, MicChoice};
 use crate::core_loop::{Command, CoreHandle, Input};
 use crate::memory::Memory;
 use crate::route::{Route, ToBrowser};
+use crate::tls::Peer;
 
 const COOKIE: &str = "lasthope_key";
 /// Longest line accepted from the "speak in writing" field.
@@ -71,19 +72,30 @@ pub async fn start(
     books_dir: PathBuf,
     mics: MicChoice,
     audio: Audio,
+    tls: bool,
 ) -> Result<Vec<String>> {
     anyhow::ensure!(dir.join("index.html").exists(), "no web UI files in {}", dir.display());
     let key = if bind.is_loopback() { None } else { Some(ui_key(&memory).await?) };
     let listener = tokio::net::TcpListener::bind((bind, port))
         .await
         .with_context(|| format!("listening on {bind}:{port}"))?;
+    let lan = if bind.is_loopback() { None } else { lan_ip() };
+    let cert = if tls { Some(crate::tls::cert(&memory, lan).await?) } else { None };
 
-    let mut links = vec![format!("http://localhost:{port}/")];
+    let scheme = if tls { "https" } else { "http" };
+    let mut links = vec![format!("{scheme}://localhost:{port}/")];
     if let Some(key) = &key {
-        let ip = lan_ip().map_or_else(|| "<this-machine's-ip>".into(), |ip| ip.to_string());
-        links.push(format!("http://{ip}:{port}/?key={key}  (other devices on your network)"));
+        let ip = lan.map_or_else(|| "<this-machine's-ip>".into(), |ip| ip.to_string());
+        links.push(format!("{scheme}://{ip}:{port}/?key={key}  (other devices on your network)"));
+    }
+    if let Some(cert) = &cert {
+        links.push(format!(
+            "self-signed certificate (each browser warns once; continue if it shows this SHA-256):\n          {}",
+            cert.fingerprint
+        ));
     }
 
+    let cert_pem = cert.as_ref().map(|c| c.cert_pem.clone());
     let app = App { handle, memory, dir, key, mode, books_dir, mics, audio };
     let router = Router::new()
         .route("/api/chamber", get(chamber))
@@ -95,15 +107,33 @@ pub async fn start(
         .route("/ws", get(socket))
         .route("/audio", get(audio_socket))
         .route("/vad/{file}", get(vad_file))
+        .route("/lasthope.crt", get(move || async move {
+            match cert_pem {
+                Some(pem) => ([(header::CONTENT_TYPE, "application/x-x509-ca-cert")], pem).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }))
         .fallback(get(file))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
-    tokio::spawn(async move {
-        let service = router.into_make_service_with_connect_info::<SocketAddr>();
-        if let Err(e) = axum::serve(listener, service).await {
-            eprintln!("  ! web UI stopped: {e}");
+    let service = router.into_make_service_with_connect_info::<Peer>();
+    match cert {
+        Some(cert) => {
+            let listener = crate::tls::TlsListener::new(listener, &cert)?;
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, service).await {
+                    eprintln!("  ! web UI stopped: {e}");
+                }
+            });
         }
-    });
+        None => {
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, service).await {
+                    eprintln!("  ! web UI stopped: {e}");
+                }
+            });
+        }
+    }
     Ok(links)
 }
 
@@ -111,7 +141,7 @@ pub async fn start(
 
 async fn guard(
     State(app): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     req: Request,
     next: Next,
 ) -> Response {

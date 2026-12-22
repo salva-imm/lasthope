@@ -80,10 +80,9 @@ native mic, and the browser's mic is closed while she thinks or speaks. The last
 to connect is the one she uses. When this machine has no mic at all, she starts in
 browser mode by herself and prints the link to open.
 
-Browsers open the mic only on a secure page: `http://localhost` counts, but
-`http://<the-pi's-address>` from another device does not. From another device, reach it
-over HTTPS (a tunnel such as Cloudflare Tunnel, or Tailscale) or, in Chrome, add the
-address under `chrome://flags/#unsafely-treat-insecure-origin-as-secure`.
+Browsers open the mic only on a secure page. `http://localhost` counts; for other devices
+lasthope serves HTTPS itself (see *Your phone* below), so a laptop or phone on your network
+can be her mic too.
 
 ### Code layout
 
@@ -95,6 +94,7 @@ src/
   audio_in.rs    mic -> VAD -> Whisper or Moonshine (and the mic gate)
   corrections.rs corrections.txt: misheard => meant, applied to every transcript
   route.rs       where she hears and speaks: this machine, or a connected browser
+  tls.rs         HTTPS for other devices: the self-signed certificate, http -> https
   models.rs      which model files each engine needs; downloads and checks missing ones
   speech_out.rs  text -> phonemes -> Kokoro or sanoTTS -> speaker, sentence chunking
   sano_heart.rs  sanoTTS Heart nano in Rust: phonemes -> durations -> mel -> harmonic-plus-noise synth
@@ -335,10 +335,21 @@ Open **http://localhost:7700** while she runs. Plain HTML, CSS and JavaScript se
 - "She answers only my voice" is shown but not built yet.
 
 **Your phone:** set `UI_BIND=0.0.0.0`. At startup she prints a second link,
-`http://<your-mac's-ip>:7700/?key=…`; open it once on the phone (the key is then kept in a
+`https://<your-mac's-ip>:7700/?key=…`; open it once on the phone (the key is then kept in a
 cookie; bookmark the page). Without the key other devices are refused. The key is made once
 and kept in the database. Whatever the setting, other websites open in your browser cannot
 reach her: requests with a foreign origin, or a foreign host name, are refused.
+
+**HTTPS:** reachable from other devices, the UI is served over HTTPS with a self-signed
+certificate (a browser opens the mic only on a secure page). It is made on first run for
+this machine's name and addresses, kept in the database, and made again if the address
+changes. Each browser warns about it once: check that the SHA-256 fingerprint it shows
+matches the one printed at startup, then continue. A plain `http://` link to the same port
+is redirected to `https://`. On an iPhone, if the mic still will not connect, install the
+certificate from `https://<address>:7700/lasthope.crt` and trust it (Settings → General →
+About → Certificate Trust Settings). `UI_TLS=on` / `off` overrides the default (HTTPS
+exactly when `UI_BIND` is not 127.0.0.1); behind a tunnel that already does HTTPS
+(Cloudflare Tunnel), plain HTTP on 127.0.0.1 is enough.
 
 ### Commands
 
@@ -389,8 +400,8 @@ cp .env.example .env    # the LLM settings, plus ASR_ENGINE=moonshine, TTS_ENGIN
 ```
 
 Without a mic on the Pi she starts in browser mode and prints the link: open it on your
-laptop or phone, press Connect, and that browser becomes her mic and speaker (see *Hearing
-through a browser* for the HTTPS a browser on another device needs). With a USB mic and a
+laptop or phone, press Connect, and that browser becomes her mic and speaker (the browser
+warns once about the self-signed certificate: see *HTTPS*). With a USB mic and a
 speaker on the Pi, she uses those instead. Measured in an arm64 container: Moonshine
 peaks at ~160 MB and Heart nano at ~110 MB, so a Pi 3 has room to spare.
 
