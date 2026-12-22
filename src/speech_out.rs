@@ -357,9 +357,17 @@ impl Engine {
     /// order and says when each has finished, so the mic stays closed until
     /// her last word has actually been heard.
     fn speak_in_browser(&self, text: &str, cancel: &AtomicBool, route: &Route) -> Result<()> {
+        // nobody to hear her yet: hold her words until a browser connects
+        // (or she is cut off), so a greeting is not spoken into the void
         if !route.has_client() {
-            eprintln!("  (no browser is connected to speak through: open the chamber and press Connect)");
-            return Ok(());
+            eprintln!("  (waiting for a browser to speak through: open the chamber and press Connect)");
+            while !route.has_client() {
+                if cancel.load(Ordering::Relaxed) || !route.is_browser() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            thread::sleep(Duration::from_millis(500)); // let the page start its audio
         }
         let mut last = None;
         let mut total = 0.0f32;
