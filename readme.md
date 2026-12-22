@@ -34,6 +34,10 @@ the same loqui-g2p phonemes Kokoro does: Heart nano takes them as they are, Amy 
 sanoTTS's mapping to Piper's phoneme ids. The Chamber lists the voices of the engine in use,
 and each engine remembers its own choice.
 
+Those two files are GPL-3.0 (they port sanoTTS's GPL code), so they are not in a default
+build. Build with `--features sano` to use `TTS_ENGINE=sano`; a default build refuses it and
+says so. See [License](#license).
+
 **Corrections:** `corrections.txt` holds words the ears keep getting wrong, one
 `misheard => meant` per line (whole words, any case; several words allowed, the longest rule
 wins). Every transcript is corrected before spoken commands and the model see it, so
@@ -139,6 +143,7 @@ cargo run --release -- --no-ui # no web UI: the program ends when the rite close
 cargo run --release -- --mics  # list microphones and show which one she will use
 cargo run --release -- --hear debug-audio/heard-*.wav   # transcribe recordings, timed (ASR_ENGINE)
 cargo run --release -- --say "Good evening." --voice 1 --out amy.wav   # her voice to a WAV, timed (TTS_ENGINE)
+cargo run --release --features sano    # any of the above with the sanoTTS voices built in
 ```
 
 `--hear` and `--say` need no LLM settings; they show what an engine makes of real audio
@@ -335,7 +340,8 @@ Ctrl-C closes the session (summary included); a second Ctrl-C quits at once.
 
 ```bash
 cargo test --release                    # unit tests
-cargo test --release -- --ignored       # + Kokoro -> Whisper round trip and the sanoTTS checks (need the models)
+cargo test --release -- --ignored       # + Kokoro -> Whisper round trip (needs the models)
+cargo test --release --features sano -- --ignored   # + the sanoTTS checks
 ```
 
 The ignored tests also run the mid-sentence hold and the spoken commands through both
@@ -343,3 +349,20 @@ Whisper and Moonshine. The sanoTTS ports were checked against sanoTTS's own Pyth
 on the same phoneme ids (correlation above 0.99999 for both voices); to repeat that, write
 its output as `heart/heart-<i>.{ids,f32}` and `amy/ref-<i>.f32` under a folder and run the
 ignored tests with `SANO_CHECK_DIR` pointing at it (without it, the comparison is skipped).
+
+## License
+
+lasthope's own code is under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): free to
+use, change and share for personal and other non-commercial purposes. Commercial use needs
+a separate license from the author; ask through
+[GitHub](https://github.com/salva-imm/lasthope).
+
+`src/sano_heart.rs` and `src/sano_amy.rs` are ports of [sanoTTS](https://github.com/ampixa/sanoTTS)
+code and stay under the [GPL-3.0](LICENSES/GPL-3.0.txt). They are only compiled with
+`--features sano`, and such a build is a GPL-3.0 work as a whole: fine to run yourself, but
+not to distribute under the PolyForm terms. A default build contains none of that code.
+
+No models are in this repository. `scripts/fetch-models.sh` downloads them from their
+authors, and each comes under its own license (Whisper and Moonshine: MIT; Kokoro:
+Apache-2.0; Silero VAD: MIT; sanoTTS voices: see sanoTTS). Check those before using a model
+commercially.

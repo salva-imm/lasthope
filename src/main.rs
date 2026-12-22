@@ -12,7 +12,9 @@ mod llm;
 mod memory;
 mod persona;
 mod rite;
+#[cfg(feature = "sano")]
 mod sano_amy;
+#[cfg(feature = "sano")]
 mod sano_heart;
 mod speech_out;
 mod streak;

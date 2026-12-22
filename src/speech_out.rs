@@ -2,7 +2,8 @@
 //!
 //! Two engines read the same phonemes: Kokoro (sherpa-onnx, 28 voices,
 //! ~400 MB) and sanoTTS (two tiny voices in pure Rust, ~3 MB). TTS_ENGINE
-//! picks one at start.
+//! picks one at start. sanoTTS is GPL-3.0 code and is only built with
+//! `--features sano`.
 //!
 //! A dedicated thread owns the engine and the speaker. Replies are split
 //! into sentences; the next sentence is synthesized while the previous one
@@ -23,7 +24,9 @@ use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
 use tokio::sync::oneshot;
 
 use crate::config::{Config, TtsEngine};
+#[cfg(feature = "sano")]
 use crate::sano_amy::Amy;
+#[cfg(feature = "sano")]
 use crate::sano_heart::HeartNano;
 
 pub const DEFAULT_SPEED: f32 = 1.0;
@@ -206,6 +209,8 @@ impl Mouth for Voice {
 
 enum Tts {
     Kokoro(OfflineTts),
+    /// GPL-3.0 code, only in builds with the `sano` feature.
+    #[cfg(feature = "sano")]
     Sano { heart: Box<HeartNano>, amy: Box<Amy> },
 }
 
@@ -234,6 +239,9 @@ impl Engine {
                 c.max_num_sentences = 1;
                 Tts::Kokoro(OfflineTts::create(&c).ok_or_else(|| anyhow!("failed to load Kokoro"))?)
             }
+            #[cfg(not(feature = "sano"))]
+            TtsEngine::Sano => anyhow::bail!("{}", crate::config::SANO_MISSING),
+            #[cfg(feature = "sano")]
             TtsEngine::Sano => {
                 file("heart-nano/front_q8.bin")?;
                 file("amy/manifest.json")?;
@@ -256,6 +264,7 @@ impl Engine {
     pub(crate) fn set_voice(&self, sid: i32, speed: f32) {
         let list = match self.tts {
             Tts::Kokoro(_) => &KOKORO,
+            #[cfg(feature = "sano")]
             Tts::Sano { .. } => &SANO,
         };
         self.settings.set(list, sid, speed);
@@ -282,6 +291,7 @@ impl Engine {
                 Ok(Some((audio.samples().to_vec(), audio.sample_rate() as u32)))
             }
             // pace is the inverse of how long each sound lasts
+            #[cfg(feature = "sano")]
             Tts::Sano { heart, amy } => {
                 let (samples, rate) = if sid == SANO_AMY {
                     let ids = amy.ids(&phonemes);

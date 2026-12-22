@@ -23,12 +23,17 @@ pub enum AsrEngine {
     Moonshine,
 }
 
+/// Why TTS_ENGINE=sano is refused in a default build.
+pub const SANO_MISSING: &str = "TTS_ENGINE=sano needs a build with the sano feature \
+(GPL-3.0 code, off by default): cargo run --release --features sano";
+
 /// What speaks her replies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtsEngine {
     /// Kokoro 82M: 28 English voices, ~400 MB.
     Kokoro,
-    /// sanoTTS: two tiny voices (amy, heart-nano), ~3 MB.
+    /// sanoTTS: two tiny voices (amy, heart-nano), ~3 MB. GPL-3.0 code,
+    /// built only with `--features sano`.
     Sano,
 }
 
@@ -106,7 +111,8 @@ impl Config {
             },
             tts_engine: match get("TTS_ENGINE").map(|e| e.to_lowercase()).as_deref() {
                 None | Some("kokoro") => TtsEngine::Kokoro,
-                Some("sano" | "sanotts") => TtsEngine::Sano,
+                Some("sano" | "sanotts") if cfg!(feature = "sano") => TtsEngine::Sano,
+                Some("sano" | "sanotts") => bail!("{SANO_MISSING}"),
                 Some(e) => bail!("TTS_ENGINE must be kokoro or sano, got {e:?}"),
             },
             corrections_path: get("CORRECTIONS_PATH").unwrap_or("./corrections.txt".into()).into(),

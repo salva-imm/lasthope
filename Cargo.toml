@@ -2,6 +2,13 @@
 name = "lasthope"
 version = "0.1.0"
 edition = "2024"
+# lasthope's own code; src/sano_*.rs are GPL-3.0 (LICENSES/GPL-3.0.txt)
+license = "PolyForm-Noncommercial-1.0.0"
+
+[features]
+# sanoTTS voices: ports of GPL-3.0 code, so off by default. A build with
+# this feature is a GPL-3.0 work as a whole.
+sano = []
 
 [dependencies]
 # speech: sherpa-onnx does STT (Whisper), VAD (Silero), TTS (Kokoro) and WAV;

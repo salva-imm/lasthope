@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// A port of GPL-3.0 code from sanoTTS (github.com/ampixa/sanoTTS); see
+// LICENSES/GPL-3.0.txt. Built only with `--features sano`.
+
 //! The sanoTTS heart-nano voice (104k parameters, 24 kHz), in plain Rust.
 //!
 //! A port of the package's own runtime (sanotts `nano.py` local-feature front

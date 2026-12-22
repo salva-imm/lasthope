@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// A port of GPL-3.0 code from sanoTTS (github.com/ampixa/sanoTTS); see
+// LICENSES/GPL-3.0.txt. Built only with `--features sano`.
+
 //! sanoTTS "amy" (piperlite, 1.45 M parameters, 22.05 kHz) in plain Rust.
 //!
 //! A port of sanoTTS's numpy runtime (`pypkg/sanotts/models.py`): Piper
