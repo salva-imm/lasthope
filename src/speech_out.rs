@@ -225,7 +225,7 @@ impl Engine {
     pub(crate) fn load(kind: TtsEngine, dir: &Path) -> Result<Self> {
         let file = |name: &str| -> Result<String> {
             let p = dir.join(name);
-            anyhow::ensure!(p.exists(), "missing voice file {} (run scripts/fetch-models.sh)", p.display());
+            anyhow::ensure!(p.exists(), "missing voice file {} (lasthope --fetch-models downloads it)", p.display());
             Ok(p.to_string_lossy().into_owned())
         };
         let tts = match kind {

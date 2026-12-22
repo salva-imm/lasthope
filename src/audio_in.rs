@@ -38,7 +38,7 @@ use crate::config::{AsrEngine, Config};
 use crate::corrections::Corrections;
 
 const SAMPLE_RATE: i32 = 16_000;
-const WHISPER_DIR: &str = "sherpa-onnx-whisper-small.en";
+pub const WHISPER_DIR: &str = "sherpa-onnx-whisper-small.en";
 pub const MOONSHINE_DIR: &str = "sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27";
 /// Silence that closes one VAD speech segment (a turn may hold several).
 const SEGMENT_SILENCE: f32 = 0.5;
@@ -365,7 +365,7 @@ impl Ears {
         let file = |p: std::path::PathBuf| -> Result<String> {
             anyhow::ensure!(
                 p.exists(),
-                "missing model file {} (run scripts/fetch-models.sh)",
+                "missing model file {} (lasthope --fetch-models downloads it)",
                 p.display()
             );
             Ok(p.to_string_lossy().into_owned())

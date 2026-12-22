@@ -30,3 +30,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # the grimoire: page text out of PDFs (pure Rust, on lopdf) and file hashes
 pdf-extract = "0.12.1"
 sha2 = "0.11.1"
+# first-run model downloads: unpacking .tar.bz2 / .tar.gz (pure Rust decoders)
+tar = "0.4.47"
+bzip2 = "0.6.1"
+flate2 = "1.1.11"

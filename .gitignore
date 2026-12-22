@@ -26,3 +26,7 @@
 
 # the grimoire: your PDFs (never in git)
 /books/
+
+# half-finished model downloads (lasthope fetches models on first run)
+*.download
+*.unpacking/

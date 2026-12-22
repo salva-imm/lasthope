@@ -79,6 +79,7 @@ src/
   core_loop.rs   the state machine: Inputs and Commands in, Events out
   audio_in.rs    mic -> VAD -> Whisper or Moonshine (and the mic gate)
   corrections.rs corrections.txt: misheard => meant, applied to every transcript
+  models.rs      which model files each engine needs; downloads and checks missing ones
   speech_out.rs  text -> phonemes -> Kokoro or sanoTTS -> speaker, sentence chunking
   sano_heart.rs  sanoTTS Heart nano in Rust: phonemes -> durations -> mel -> harmonic-plus-noise synth
   sano_amy.rs    sanoTTS Amy (piperlite) in Rust: Piper ids -> durations -> latent -> waveform decoder
@@ -114,15 +115,24 @@ sends `Command`s and watches `Event`s:
 
 ## Setup
 
-1. **Rust** 1.87 or newer.
-2. **Speech models**:
+1. **The program**: either download a build from the
+   [releases](https://github.com/salva-imm/lasthope/releases) (Linux x64, Raspberry Pi,
+   macOS Apple silicon and Intel, Windows x64) and unpack it, or build from source with
+   **Rust** 1.87 or newer (`cargo build --release`). Run it from its own folder: it finds
+   `ui/`, `persona.md` and its models there.
+2. **Speech models** are downloaded on first run: whatever the configured engines need and
+   is missing, from the authors' release pages, checked against pinned SHA-256 sums. Whisper
+   and Kokoro (the defaults) are ~940 MB to download; Moonshine is ~30 MB. To fetch ahead
+   of time:
    ```bash
-   ./scripts/fetch-models.sh          # the engines .env names (Whisper + Kokoro when unset, ~450 MB download)
-   ./scripts/fetch-models.sh light    # Moonshine Tiny + sanoTTS only (~33 MB download)
-   ./scripts/fetch-models.sh all      # every engine
+   lasthope --fetch-models          # the engines .env names (Whisper + Kokoro when unset)
+   lasthope --fetch-models light    # Moonshine Tiny (+ sanoTTS in a build with it)
+   lasthope --fetch-models all      # every engine
    ```
-   Kokoro goes in `./kokoro-multi-lang-v1_0`; Whisper, Moonshine, the VAD and the sanoTTS
-   voices (`sano/`) in `./models` (all gitignored).
+   (From source: `cargo run --release -- --fetch-models`.) Kokoro goes in
+   `./kokoro-multi-lang-v1_0`; Whisper, Moonshine, the VAD and the sanoTTS voices (`sano/`)
+   in `./models` (all gitignored). An interrupted download leaves nothing half-made behind;
+   it is simply fetched again next time.
 3. **LLM settings**: copy `.env.example` to `.env` and fill in the three values.
    ```bash
    LLM_BASE_URL=https://api.groq.com/openai/v1
@@ -336,6 +346,33 @@ Type these in the terminal, in either mode:
 
 Ctrl-C closes the session (summary included); a second Ctrl-C quits at once.
 
+## Raspberry Pi
+
+The `aarch64-unknown-linux-gnu` release runs on a Raspberry Pi 4 or 5 with the 64-bit
+Raspberry Pi OS (Bookworm or newer; the 32-bit OS is not supported). Use the light ears, and
+a USB mic and speaker or headset:
+
+```bash
+tar xzf lasthope-*-aarch64-unknown-linux-gnu.tar.gz && cd lasthope-*/
+cp .env.example .env        # fill in the LLM settings and set ASR_ENGINE=moonshine
+./lasthope --mics           # check she sees the USB mic
+./lasthope                  # first run downloads the models
+```
+
+To reach the web UI from another machine, set `UI_BIND=0.0.0.0` (it then asks for a key).
+Kokoro is slower on a Pi than on a laptop; the sanoTTS voices are far lighter, but they are
+GPL-3.0 and not in the release builds: build on the Pi with `--features sano` to use them
+yourself.
+
+## Builds
+
+GitHub Actions builds and tests every push on Linux (x64 and arm64), macOS and Windows
+(`.github/workflows/ci.yml`). Pushing a tag such as `v0.2.0` builds the release archives
+for all five targets and publishes them with their SHA-256 sums
+(`.github/workflows/release.yml`). Release builds never include the sanoTTS feature. The
+macOS builds are not signed: after unpacking, run
+`xattr -d com.apple.quarantine lasthope` once, or macOS refuses to open it.
+
 ## Tests
 
 ```bash
@@ -362,7 +399,7 @@ code and stay under the [GPL-3.0](LICENSES/GPL-3.0.txt). They are only compiled 
 `--features sano`, and such a build is a GPL-3.0 work as a whole: fine to run yourself, but
 not to distribute under the PolyForm terms. A default build contains none of that code.
 
-No models are in this repository. `scripts/fetch-models.sh` downloads them from their
+No models are in this repository. lasthope downloads them from their
 authors, and each comes under its own license (Whisper and Moonshine: MIT; Kokoro:
 Apache-2.0; Silero VAD: MIT; sanoTTS voices: see sanoTTS). Check those before using a model
 commercially.

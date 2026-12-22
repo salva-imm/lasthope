@@ -10,6 +10,7 @@ mod corrections;
 mod grimoire;
 mod llm;
 mod memory;
+mod models;
 mod persona;
 mod rite;
 #[cfg(feature = "sano")]
@@ -37,6 +38,7 @@ use crate::speech_out::{Mouth, Voice};
 
 const USAGE: &str = "\
 usage: lasthope [--text] [--no-ui] | --mics | --hear FILE.wav… | --say TEXT [--voice N] [--out FILE.wav]
+                | --fetch-models [all|light]
 
   --text   type instead of speaking: stdin replaces the mic, stdout the speaker
            (no speech models are loaded)
@@ -45,6 +47,8 @@ usage: lasthope [--text] [--no-ui] | --mics | --hear FILE.wav… | --say TEXT [-
            (with MIC_DEVICE; a mic chosen in the Chamber or with /mic overrides it)
   --hear   transcribe WAV files with the ears (ASR_ENGINE, corrections.txt applied) and time it
   --say    speak TEXT into a WAV file (TTS_ENGINE; default output.wav) and time it
+  --fetch-models  download the speech models now: the configured engines, every engine
+           (all) or the small ones (light). Missing models are also fetched on first use.
 
 settings (environment or .env): LLM_BASE_URL, LLM_API_KEY, LLM_MODEL
 optional: LLM_TEMPERATURE (0.8), PERSONA_PATH (./persona.md), DB_PATH (./lasthope.db),
@@ -74,10 +78,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|a| a == "--hear") {
-        return hear(&args[1..]);
+        return hear(&args[1..]).await;
     }
     if args.first().is_some_and(|a| a == "--say") {
-        return say(&args[1..]);
+        return say(&args[1..]).await;
+    }
+    if args.first().is_some_and(|a| a == "--fetch-models") {
+        anyhow::ensure!(args.len() <= 2, "--fetch-models takes at most one of all, light\n\n{USAGE}");
+        let set = models::Set::parse(args.get(1).map(String::as_str))?;
+        let cfg = Config::load_speech()?;
+        let n = models::ensure(&cfg, set).await?;
+        eprintln!("{}", if n == 0 { "models ready (nothing to fetch)" } else { "models ready" });
+        return Ok(());
     }
     if let Some(bad) = args.iter().find(|a| *a != "--text" && *a != "--no-ui") {
         anyhow::bail!("unknown argument {bad:?}\n\n{USAGE}");
@@ -105,6 +117,7 @@ async fn main() -> Result<()> {
         Arc::new(text_io::TextMouth)
     } else {
         let t = Instant::now();
+        models::ensure(&cfg, models::Set::Configured).await?;
         eprintln!("loading voice and ears…");
         let voice = Voice::spawn(&cfg)?;
         let h = handle.clone();
@@ -173,9 +186,10 @@ async fn main() -> Result<()> {
 }
 
 /// `--hear FILE…`: what the ears make of recordings, and how fast.
-fn hear(files: &[String]) -> Result<()> {
+async fn hear(files: &[String]) -> Result<()> {
     anyhow::ensure!(!files.is_empty(), "--hear needs WAV files\n\n{USAGE}");
     let cfg = Config::load_speech()?;
+    models::ensure(&cfg, models::Set::Ears).await?;
     let t = Instant::now();
     let ears = audio_in::Ears::load(&cfg.models_dir, cfg.asr_engine)?;
     let fix = corrections::Corrections::new(cfg.corrections_path.clone());
@@ -197,7 +211,7 @@ fn hear(files: &[String]) -> Result<()> {
 }
 
 /// `--say TEXT [--voice N] [--out FILE]`: her voice into a WAV file, timed.
-fn say(args: &[String]) -> Result<()> {
+async fn say(args: &[String]) -> Result<()> {
     let mut text = None;
     let mut voice = None;
     let mut out = "output.wav".to_string();
@@ -212,6 +226,7 @@ fn say(args: &[String]) -> Result<()> {
     }
     let text = text.ok_or_else(|| anyhow::anyhow!("--say needs the text\n\n{USAGE}"))?;
     let cfg = Config::load_speech()?;
+    models::ensure(&cfg, models::Set::Voice).await?;
     speech_out::set_engine(cfg.tts_engine);
     let list = speech_out::voice_list();
     let dir = match cfg.tts_engine {

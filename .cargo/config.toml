@@ -1,0 +1,6 @@
+# sherpa-onnx's prebuilt Windows libraries use the static C runtime (/MT);
+# link the Rust side (and SQLite, built by cc) the same way.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
