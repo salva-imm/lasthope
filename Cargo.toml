@@ -1,6 +1,6 @@
 [package]
 name = "lasthope"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # lasthope's own code; src/sano_*.rs are GPL-3.0 (LICENSES/GPL-3.0.txt)
 license = "PolyForm-Noncommercial-1.0.0"
