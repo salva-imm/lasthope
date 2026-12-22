@@ -386,18 +386,15 @@ lasthope runs on a Raspberry Pi 3, 4 or 5 with the 64-bit Raspberry Pi OS (Bookw
 newer; the 32-bit OS is not supported). Use the light engines: Moonshine for the ears and
 sanoTTS for the voice. Whisper and Kokoro need more memory and speed than a Pi 3's 1 GB.
 
-sanoTTS is GPL-3.0, so it is not in the releases; build the Pi binary with it yourself, on
-your Mac (or any machine with Docker):
-
-```bash
-scripts/build-pi.sh                       # -> dist/lasthope-pi-sano.tar.gz
-scp dist/lasthope-pi-sano.tar.gz pi@raspberrypi.local:
-```
+Download `lasthope-<version>-aarch64-unknown-linux-gnu-sano.tar.gz` from the
+[releases](https://github.com/salva-imm/lasthope/releases) (sanoTTS built in), or build the
+same yourself on your Mac (or any machine with Docker) with `scripts/build-pi.sh`
+(-> `dist/lasthope-pi-sano.tar.gz`).
 
 On the Pi:
 
 ```bash
-tar xzf lasthope-pi-sano.tar.gz && cd lasthope-pi-sano
+tar xzf lasthope-*-aarch64-unknown-linux-gnu-sano.tar.gz && cd lasthope-*-sano
 cp .env.example .env    # the LLM settings, plus ASR_ENGINE=moonshine, TTS_ENGINE=sano, UI_BIND=0.0.0.0
 ./lasthope              # first run downloads ~35 MB of models
 ```
@@ -416,7 +413,8 @@ The plain `aarch64-unknown-linux-gnu` release also runs on a Pi, with Kokoro as 
 GitHub Actions builds and tests every push on Linux (x64 and arm64), macOS and Windows
 (`.github/workflows/ci.yml`). Pushing a tag such as `v0.2.0` builds the release archives
 for all five targets (both Macs on one runner) and publishes them with their SHA-256 sums
-(`.github/workflows/release.yml`). Release builds never include the sanoTTS feature. The
+(`.github/workflows/release.yml`). Each platform gets two archives: the standard one, and
+`-sano` with the sanoTTS voices built in (GPL-3.0 as a whole, see License). The
 macOS builds are not signed: after unpacking, run
 `xattr -d com.apple.quarantine lasthope` once, or macOS refuses to open it.
 
@@ -443,8 +441,9 @@ a separate license from the author; ask through
 
 `src/sano_heart.rs` and `src/sano_amy.rs` are ports of [sanoTTS](https://github.com/ampixa/sanoTTS)
 code and stay under the [GPL-3.0](LICENSES/GPL-3.0.txt). They are only compiled with
-`--features sano`, and such a build is a GPL-3.0 work as a whole: fine to run yourself, but
-not to distribute under the PolyForm terms. A default build contains none of that code.
+`--features sano`, and such a build is distributed under the GPL-3.0 as a whole: the
+`-sano` release archives carry the GPL (COPYING) instead of the PolyForm license. A
+default build contains none of that code.
 
 No models are in this repository. lasthope downloads them from their
 authors, and each comes under its own license (Whisper and Moonshine: MIT; Kokoro:

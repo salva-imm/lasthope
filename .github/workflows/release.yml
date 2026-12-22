@@ -1,6 +1,7 @@
 # Push a tag like v0.2.0 to build the desktop and Raspberry Pi binaries and
-# attach them to a GitHub release. Release builds never include the GPL-3.0
-# sanoTTS feature (see readme, License); the models are fetched on first run.
+# attach them to a GitHub release. Each platform gets two archives: the
+# standard one (PolyForm Noncommercial) and "-sano", with the sanoTTS voices
+# built in, which is GPL-3.0 as a whole. The models are fetched on first run.
 name: Release
 
 on:
@@ -39,19 +40,34 @@ jobs:
       - name: Build and package
         shell: bash
         run: |
+          exe=lasthope; [ "$RUNNER_OS" = Windows ] && exe=lasthope.exe
+          pack() { # $1 = archive name
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd dist && 7z a -tzip "$1.zip" "$1" >/dev/null)
+            else
+              (cd dist && tar czf "$1.tar.gz" "$1")
+            fi
+          }
           for target in ${{ matrix.targets }}; do
             rustup target add "$target"
+            # the standard build: PolyForm Noncommercial
             cargo build --release --locked --target "$target"
             name="lasthope-${GITHUB_REF_NAME}-$target"
             mkdir -p "dist/$name"
-            exe=lasthope; [ "$RUNNER_OS" = Windows ] && exe=lasthope.exe
             cp "target/$target/release/$exe" "dist/$name/"
             cp -R ui persona.md corrections.txt .env.example readme.md LICENSE.md LICENSES "dist/$name/"
-            if [ "$RUNNER_OS" = Windows ]; then
-              (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
-            else
-              (cd dist && tar czf "$name.tar.gz" "$name")
-            fi
+            pack "$name"
+            # with the sanoTTS voices: GPL-3.0 code inside, so this archive as a whole is GPL-3.0
+            cargo build --release --locked --target "$target" --features sano
+            name="lasthope-${GITHUB_REF_NAME}-$target-sano"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/$exe" "dist/$name/"
+            cp -R ui persona.md corrections.txt .env.example readme.md "dist/$name/"
+            cp LICENSES/GPL-3.0.txt "dist/$name/COPYING"
+            printf '%s\n' "This build includes the sanoTTS voices (GPL-3.0) and is distributed" \
+              "under the GNU General Public License v3.0 as a whole: see COPYING." \
+              "Source: https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME}" > "dist/$name/LICENSE.txt"
+            pack "$name"
           done
       - uses: actions/upload-artifact@v4
         with:
